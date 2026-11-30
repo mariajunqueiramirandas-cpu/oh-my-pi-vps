@@ -35,7 +35,7 @@ import {
 	pushBranch,
 	resolveCommit,
 } from "./git";
-import { openPullRequest } from "./github";
+import { type GithubService, openPullRequest } from "./github";
 import { hashSecret, KeyedSerial, newId } from "./ids";
 import type { Notification, Notifier } from "./notify";
 import type { CredentialService } from "./credentials";
@@ -90,6 +90,14 @@ const LAUNCH_SCRIPT = [
 	'  if [ -f "$OMP_HUB_PROFILE/$f" ]; then cp "$OMP_HUB_PROFILE/$f" "$agent/$f"; fi',
 	"done",
 	'cp -R "$OMP_HUB_PROFILE/rules" "$agent/rules"',
+	'if [ -n "$GIT_AUTHOR_NAME" ]; then',
+	'  git config --global user.name "$GIT_AUTHOR_NAME"',
+	'  git config --global user.email "$GIT_AUTHOR_EMAIL"',
+	"  if [ -d .git ]; then",
+	'    git config user.name "$GIT_AUTHOR_NAME"',
+	'    git config user.email "$GIT_AUTHOR_EMAIL"',
+	"  fi",
+	"fi",
 	`for ext in "\${OMP_HUB_EXTENSIONS_DIR:-${IMAGE_EXTENSIONS_DIR}}"/*; do`,
 	'  if [ -d "$ext" ]; then set -- "$@" --extension "$ext"; fi',
 	"done",
@@ -148,6 +156,8 @@ export interface SessionDeps {
 	notifier: Notifier;
 	profile: ProfileService;
 	secrets: SecretService;
+	/** GitHub OAuth account and git/sandbox credentials. */
+	github?: GithubService;
 	/** Subscription logins; agents connect to its broker when it holds credentials. */
 	credentials?: CredentialService;
 	/** How sandboxes reach the hub, or null when they cannot. */
@@ -186,6 +196,7 @@ export class SessionManager {
 	readonly #notifier: Notifier;
 	readonly #profile: ProfileService;
 	readonly #secrets: SecretService;
+	readonly #github: GithubService | undefined;
 	readonly #credentials: CredentialService | undefined;
 	readonly #sandboxHubUrl: () => string | null;
 	#warnedUnreachable = false;
@@ -209,6 +220,7 @@ export class SessionManager {
 		this.#notifier = deps.notifier;
 		this.#profile = deps.profile;
 		this.#secrets = deps.secrets;
+		this.#github = deps.github;
 		this.#credentials = deps.credentials;
 		this.#sandboxHubUrl = deps.sandboxHubUrl ?? (() => null);
 		this.ownerLabel = hashSecret(deps.config.dataDir).slice(0, 16);
@@ -394,12 +406,23 @@ export class SessionManager {
 				"  git add -A",
 				'  git diff --cached --quiet || git commit --quiet --no-verify -m "$OMP_HUB_COMMIT_MESSAGE"',
 				"fi",
-				'git bundle create "$3" "refs/heads/$2" --not --remotes=origin',
+				'git bundle create "$3" "refs/heads/$2" --not "$4"',
 			].join("\n");
-			const result = await this.#runtime.run(spec, ["sh", "-c", script, "sh", paths.work, row.branch, bundle], {
-				timeoutMs: TASK_TIMEOUT_MS,
-				env: options.message ? { OMP_HUB_COMMIT_MESSAGE: options.message } : {},
-			});
+			const author = this.#gitAuthor();
+			const result = await this.#runtime.run(
+				spec,
+				["sh", "-c", script, "sh", paths.work, row.branch, bundle, row.baseCommit],
+				{
+					timeoutMs: TASK_TIMEOUT_MS,
+					env: {
+						GIT_AUTHOR_NAME: author.name,
+						GIT_AUTHOR_EMAIL: author.email,
+						GIT_COMMITTER_NAME: author.name,
+						GIT_COMMITTER_EMAIL: author.email,
+						...(options.message ? { OMP_HUB_COMMIT_MESSAGE: options.message } : {}),
+					},
+				},
+			);
 			if (result.exitCode !== 0) {
 				const stderr = result.stderr.trim();
 				if (/empty bundle/i.test(stderr))
@@ -421,6 +444,7 @@ export class SessionManager {
 						expectedRemoteSha: row.publishedSha,
 						force: options.force,
 						timeoutMs: this.#config.git.timeoutMs,
+						env: this.#gitEnv(),
 					});
 					return imported;
 				});
@@ -447,25 +471,29 @@ export class SessionManager {
 		id: string,
 		input: { title?: string; body?: string; draft?: boolean; message?: string },
 	): Promise<{ url: string; number: number; created: boolean }> {
-		const github = this.#config.github;
-		if (!github) throw new HubError(422, "configure github in hub.yaml to open pull requests");
-		const token = process.env[github.tokenEnv];
-		if (!token) throw new HubError(422, `set ${github.tokenEnv} in the hub's environment to open pull requests`);
+		const token = this.#github ? this.#github.requireToken() : process.env[this.#config.github.tokenEnv]?.trim();
+		if (!token) {
+			throw new HubError(
+				422,
+				`sign in to GitHub in Settings (or set ${this.#config.github.tokenEnv} in the hub's environment) to open pull requests`,
+			);
+		}
 		const row = this.#row(id);
 		const repo = this.#repos.get(row.repoId);
-		const coordinates = parseGithubRepo(repo.url);
+		const coordinates = parseGithubRepo(repo.url, this.#github?.webUrl ?? this.#config.github.webUrl);
 		if (!coordinates) throw new HubError(422, `${repo.url} is not a GitHub repository`);
 		await this.publish(id, { message: input.message });
-		const pull = await openPullRequest({
-			apiUrl: github.apiUrl,
-			token,
+		const pullInput = {
 			...coordinates,
 			head: row.branch,
 			base: row.baseRef,
 			title: input.title ?? row.title ?? row.branch,
 			body: input.body,
 			draft: input.draft,
-		});
+		};
+		const pull = this.#github
+			? await this.#github.openPullRequest(pullInput)
+			: await openPullRequest({ ...pullInput, apiUrl: this.#config.github.apiUrl, token });
 		this.#store.updateSession(id, { pullRequestUrl: pull.url });
 		return pull;
 	}
@@ -511,7 +539,7 @@ export class SessionManager {
 			const mirror = this.#repos.mirrorPath(repo.id);
 			say(`fetching ${repo.name}`);
 			await this.#repos.locks
-				.run(repo.id, () => fetchMirror(mirror, this.#config.git.timeoutMs))
+				.run(repo.id, () => fetchMirror(mirror, this.#config.git.timeoutMs, this.#gitEnv()))
 				.catch(error => {
 					say(
 						`fetch failed, using the last mirrored state: ${error instanceof Error ? error.message : String(error)}`,
@@ -522,9 +550,10 @@ export class SessionManager {
 			await createCheckout({
 				mirrorPath: mirror,
 				checkoutPath: layout.work,
+				remoteUrl: repo.url,
 				baseCommit,
 				branch: row.branch,
-				author: this.#config.git.author,
+				author: this.#gitAuthor(),
 				timeoutMs: this.#config.git.timeoutMs,
 			});
 			const environment = this.#environments.get(row.environmentId);
@@ -954,6 +983,14 @@ export class SessionManager {
 		};
 	}
 
+	#gitAuthor(): { name: string; email: string } {
+		return this.#github?.author(this.#config.git.author) ?? this.#config.git.author;
+	}
+
+	#gitEnv(): Record<string, string> {
+		return this.#github?.gitEnv() ?? {};
+	}
+
 	#spec(
 		row: SessionRow,
 		environment: EnvironmentView,
@@ -972,12 +1009,16 @@ export class SessionManager {
 		const definition = environment.definition;
 		const env: Record<string, string> = { ...definition.env, OMP_HUB_SESSION: row.id };
 		if (options.secrets) {
+			Object.assign(env, this.#github?.sandboxEnv(this.#config.git.author) ?? {});
 			// Keys from the settings page first; an environment's forwarded hub secrets refine them.
 			Object.assign(env, this.#secrets.values());
 			for (const name of definition.secrets) {
 				const value = process.env[name];
 				if (value === undefined) logger.warn("hub: secret is not set in the hub environment", { name });
 				else env[name] = value;
+			}
+			if (this.#github?.status().source === "oauth") {
+				Object.assign(env, this.#github.sandboxEnv(this.#config.git.author));
 			}
 		}
 		const sandboxLayout = {

@@ -4,7 +4,7 @@ import type { AgentProfile, ProviderInfo, RuleFile } from "../../contract";
 import { api, clearToken, errorText } from "../api";
 import { useResource, useToast } from "../hooks";
 import { ErrorNotice, Field, relativeTime, Sheet, Toast, TopBar } from "../ui";
-import { SubscriptionsSection } from "./subscriptions";
+import { GithubSection, SubscriptionsSection } from "./subscriptions";
 
 type Patch = Partial<Omit<AgentProfile, "updatedAt">>;
 
@@ -87,6 +87,14 @@ export function SettingsPage(props: { onSignOut(): void }) {
 					onChanged={message => {
 						showToast(message);
 						void providers.reload();
+					}}
+				/>
+
+				<GithubSection
+					onChanged={message => {
+						setSaved(true);
+						showToast(message);
+						void info.reload();
 					}}
 				/>
 

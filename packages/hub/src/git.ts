@@ -75,6 +75,23 @@ export async function runGit(args: string[], options: GitOptions = {}): Promise<
 }
 
 const REMOTE_URL_PATTERN = /^(?:https?:\/\/|ssh:\/\/|git:\/\/|file:\/\/|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:|\/)/;
+const SHORTHAND_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+/** Expand `owner/repo` shorthand to a GitHub HTTPS clone URL. */
+export function normalizeRepoUrl(url: string, webUrl = "https://github.com"): string {
+	const trimmed = url.trim();
+	if (
+		SHORTHAND_REPO_PATTERN.test(trimmed) &&
+		!trimmed.startsWith(".") &&
+		!trimmed.startsWith("-") &&
+		!trimmed.includes("..")
+	) {
+		const base = webUrl.replace(/\/+$/, "");
+		const repo = trimmed.replace(/\.git$/, "");
+		return `${base}/${repo}.git`;
+	}
+	return trimmed;
+}
 
 /** Accept only plain transport URLs: no option injection, no `ext::`/helper transports. */
 export function assertRemoteUrl(url: string): void {
@@ -102,9 +119,13 @@ export function repoNameFromUrl(url: string): string {
 }
 
 /** The remote's default branch, from its advertised `HEAD` symref. */
-export async function remoteDefaultBranch(url: string, timeoutMs?: number): Promise<string | null> {
+export async function remoteDefaultBranch(
+	url: string,
+	timeoutMs?: number,
+	env?: Record<string, string>,
+): Promise<string | null> {
 	assertRemoteUrl(url);
-	const out = await runGit(["ls-remote", "--symref", "--", url, "HEAD"], { timeoutMs });
+	const out = await runGit(["ls-remote", "--symref", "--", url, "HEAD"], { timeoutMs, env });
 	const match = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(out);
 	return match ? match[1] : null;
 }
@@ -126,6 +147,7 @@ export async function ensureMirror(
 	url: string,
 	mirrorPath: string,
 	timeoutMs?: number,
+	env?: Record<string, string>,
 ): Promise<{ defaultBranch: string | null }> {
 	assertRemoteUrl(url);
 	if (!(await isRepository(mirrorPath))) {
@@ -139,14 +161,14 @@ export async function ensureMirror(
 		await runGit(["config", "gc.auto", "0"], { cwd: mirrorPath });
 		await runGit(["config", "maintenance.auto", "false"], { cwd: mirrorPath });
 	}
-	await fetchMirror(mirrorPath, timeoutMs);
-	const defaultBranch = await remoteDefaultBranch(url, timeoutMs).catch(() => null);
+	await fetchMirror(mirrorPath, timeoutMs, env);
+	const defaultBranch = await remoteDefaultBranch(url, timeoutMs, env).catch(() => null);
 	if (defaultBranch) await runGit(["symbolic-ref", "HEAD", `refs/heads/${defaultBranch}`], { cwd: mirrorPath });
 	return { defaultBranch };
 }
 
-export async function fetchMirror(mirrorPath: string, timeoutMs?: number): Promise<void> {
-	await runGit(["fetch", "--prune", "--quiet", "origin"], { cwd: mirrorPath, timeoutMs });
+export async function fetchMirror(mirrorPath: string, timeoutMs?: number, env?: Record<string, string>): Promise<void> {
+	await runGit(["fetch", "--prune", "--quiet", "origin"], { cwd: mirrorPath, timeoutMs, env });
 }
 
 /** Resolve a branch, tag or sha to a commit id in a repository the hub owns. */
@@ -163,6 +185,8 @@ export async function resolveCommit(repoPath: string, ref: string): Promise<stri
 export interface CheckoutOptions {
 	mirrorPath: string;
 	checkoutPath: string;
+	/** Upstream repository URL set on `origin` after borrowing objects from `mirrorPath`. */
+	remoteUrl?: string;
 	baseCommit: string;
 	branch: string;
 	author: { name: string; email: string };
@@ -170,9 +194,9 @@ export interface CheckoutOptions {
 }
 
 /**
- * Clone a working checkout that borrows the mirror's objects (`--shared`) and
- * start the session branch at `baseCommit`. The mirror stays the checkout's
- * `origin`, so a sandbox that mounts it read-only can fetch but never push.
+ * Clone a working checkout that borrows the mirror's objects (`--shared`),
+ * point `origin` at the upstream repository so the agent can push directly
+ * when authenticated, and start the session branch at `baseCommit`.
  */
 export async function createCheckout(options: CheckoutOptions): Promise<void> {
 	assertRef(options.branch);
@@ -181,8 +205,13 @@ export async function createCheckout(options: CheckoutOptions): Promise<void> {
 		timeoutMs: options.timeoutMs,
 	});
 	const cwd = options.checkoutPath;
+	if (options.remoteUrl) {
+		assertRemoteUrl(options.remoteUrl);
+		await runGit(["remote", "set-url", "origin", options.remoteUrl], { cwd });
+	}
 	await runGit(["config", "user.name", options.author.name], { cwd });
 	await runGit(["config", "user.email", options.author.email], { cwd });
+	await runGit(["config", "push.autoSetupRemote", "true"], { cwd });
 	await runGit(["checkout", "--quiet", "-b", options.branch, options.baseCommit], {
 		cwd,
 		timeoutMs: options.timeoutMs,
@@ -224,24 +253,55 @@ export interface PushOptions {
 	/** Overwrite whatever the remote branch holds. */
 	force?: boolean;
 	timeoutMs?: number;
+	env?: Record<string, string>;
 }
 
-/** Push a mirror ref to `origin`, refusing to clobber commits the hub has not seen. */
+/**
+ * Push a mirror ref to `origin`, refusing to clobber commits the hub or agent
+ * has not seen. Fast-forwards (including when the agent already pushed from
+ * inside the sandbox) succeed directly; amended commits use a lease against
+ * `expectedRemoteSha`.
+ */
 export async function pushBranch(options: PushOptions): Promise<void> {
 	assertRef(options.branch);
 	const target = `refs/heads/${options.branch}`;
-	const lease = options.force ? "--force" : `--force-with-lease=${target}:${options.expectedRemoteSha ?? ""}`;
-	await runGit(["push", "--quiet", "--no-verify", lease, "origin", `${options.sourceRef}:${target}`], {
+	const gitOpts: GitOptions = {
 		cwd: options.mirrorPath,
 		timeoutMs: options.timeoutMs,
-	});
+		env: options.env,
+	};
+	if (options.force) {
+		await runGit(["push", "--quiet", "--no-verify", "--force", "origin", `${options.sourceRef}:${target}`], gitOpts);
+		return;
+	}
+	if (options.expectedRemoteSha === null) {
+		await runGit(["push", "--quiet", "--no-verify", "origin", `${options.sourceRef}:${target}`], gitOpts);
+		return;
+	}
+	try {
+		await runGit(["push", "--quiet", "--no-verify", "origin", `${options.sourceRef}:${target}`], gitOpts);
+	} catch (error) {
+		if (error instanceof GitError && /rejected|fetch first|non-fast-forward/.test(error.stderr)) {
+			const lease = `--force-with-lease=${target}:${options.expectedRemoteSha}`;
+			await runGit(["push", "--quiet", "--no-verify", lease, "origin", `${options.sourceRef}:${target}`], gitOpts);
+			return;
+		}
+		throw error;
+	}
 }
 
 /** `{ owner, repo }` for GitHub HTTPS/SSH URLs. */
-export function parseGithubRepo(url: string): { owner: string; repo: string } | null {
+export function parseGithubRepo(url: string, webUrl = "https://github.com"): { owner: string; repo: string } | null {
 	const match =
-		/^(?:https:\/\/(?:[^@/]+@)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(
+		/^(?:https?:\/\/(?:[^@/]+@)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(
 			url,
 		);
-	return match ? { owner: match[1], repo: match[2] } : null;
+	if (match) return { owner: match[1], repo: match[2] };
+	const base = webUrl.replace(/\/+$/, "");
+	if (url.startsWith(`${base}/`)) {
+		const rest = url.slice(base.length + 1);
+		const custom = /^([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(rest);
+		if (custom) return { owner: custom[1], repo: custom[2] };
+	}
+	return null;
 }

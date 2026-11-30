@@ -9,6 +9,8 @@ import type {
 	DialogAnswer,
 	DiffResult,
 	EnvironmentView,
+	GithubLoginView,
+	GithubStatus,
 	HubInfo,
 	LoginView,
 	MessagesResult,
@@ -166,6 +168,13 @@ export const api = {
 		answer: (id: string, inputId: string, value: string) =>
 			request<LoginView>("POST", at("logins", id, "input"), { inputId, value }),
 		cancel: (id: string) => request<LoginView>("DELETE", at("logins", id)),
+	},
+	github: {
+		status: () => request<GithubStatus>("GET", at("github")),
+		startLogin: () => request<GithubLoginView>("POST", at("github", "login")),
+		getLogin: (id: string) => request<GithubLoginView>("GET", at("github", "login", id)),
+		cancelLogin: (id: string) => request<GithubLoginView>("DELETE", at("github", "login", id)),
+		signOut: () => request<{ deleted: boolean }>("DELETE", at("github")),
 	},
 	tokens: {
 		list: () => request<TokenInfo[]>("GET", at("tokens")),

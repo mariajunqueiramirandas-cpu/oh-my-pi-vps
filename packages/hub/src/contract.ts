@@ -275,3 +275,26 @@ export interface LoginView {
 	account: string | null;
 	startedAt: number;
 }
+
+export interface GithubAccount {
+	login: string;
+	name: string;
+	email: string;
+	connectedAt: number;
+}
+
+export interface GithubStatus {
+	connected: boolean;
+	source: "oauth" | "env" | null;
+	account: GithubAccount | null;
+}
+
+export interface GithubLoginView {
+	id: string;
+	status: "starting" | "waiting" | "done" | "failed" | "cancelled";
+	url: string | null;
+	userCode: string | null;
+	error: string | null;
+	account: GithubAccount | null;
+	startedAt: number;
+}

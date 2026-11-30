@@ -1,7 +1,7 @@
-/** Settings → Subscriptions: sign in with a plan you already pay for, from the phone. */
+/** Settings → Subscriptions & GitHub: sign in from the phone. */
 import { Plus } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import type { LoginView, SubscriptionProvider } from "../../contract";
+import type { GithubAccount, GithubLoginView, LoginView, SubscriptionProvider } from "../../contract";
 import { api, errorText } from "../api";
 import { useResource } from "../hooks";
 import { ErrorNotice, Field, Sheet } from "../ui";
@@ -265,6 +265,160 @@ function SignInSheet(props: { provider: SubscriptionProvider; onClose(): void; o
 			{(login?.status === "failed" || login?.status === "cancelled") && (
 				<>
 					<ErrorNotice error={login.error ?? "Sign-in did not finish."} />
+					<button type="button" className="btn block" onClick={props.onClose}>
+						Close
+					</button>
+				</>
+			)}
+			{active && (
+				<div className="row-actions">
+					<button type="button" className="btn" onClick={close}>
+						Cancel sign-in
+					</button>
+				</div>
+			)}
+		</Sheet>
+	);
+}
+
+export function GithubSection(props: { onChanged(message: string): void }) {
+	const github = useResource(() => api.github.status(), []);
+	const [signingIn, setSigningIn] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+	const account = github.data?.account ?? null;
+	const fromEnv = github.data?.connected === true && github.data.source === "env";
+
+	return (
+		<section className="section">
+			<h2>GitHub</h2>
+			<p className="lead">
+				Sign in so the hub and your agents can clone private repositories, commit as you, push branches and open
+				pull requests.
+			</p>
+			<ErrorNotice error={error ?? github.error} />
+			{(account || fromEnv) && (
+				<ul className="list">
+					<li>
+						<div className="item s-idle">
+							<span className="stripe" aria-hidden="true" />
+							<span className="main">
+								<span className="title">{account ? `@${account.login}` : "GitHub token from server"}</span>
+								<span className="sub">
+									<span>
+										{account
+											? `Commits as ${account.name} <${account.email}>`
+											: "Sign in below to commit and push under your own GitHub account"}
+									</span>
+								</span>
+							</span>
+							{account && (
+								<button
+									type="button"
+									className="btn danger"
+									onClick={async () => {
+										try {
+											await api.github.signOut();
+											await github.reload();
+											props.onChanged("Signed out of GitHub");
+										} catch (cause) {
+											setError(errorText(cause));
+										}
+									}}
+								>
+									Sign out
+								</button>
+							)}
+						</div>
+					</li>
+				</ul>
+			)}
+			<div className="row-actions">
+				<button type="button" className="btn" onClick={() => setSigningIn(true)}>
+					<Plus size={16} /> {account ? "Switch GitHub account" : "Sign in with GitHub"}
+				</button>
+			</div>
+			{signingIn && (
+				<GithubSignInSheet
+					onClose={() => setSigningIn(false)}
+					onDone={signedIn => {
+						setSigningIn(false);
+						void github.reload();
+						props.onChanged(`Signed in to GitHub${signedIn ? ` as @${signedIn.login}` : ""}`);
+					}}
+				/>
+			)}
+		</section>
+	);
+}
+
+function GithubSignInSheet(props: { onClose(): void; onDone(account: GithubAccount | null): void }) {
+	const [login, setLogin] = useState<GithubLoginView | null>(null);
+	const [error, setError] = useState<string | null>(null);
+
+	useEffect(() => {
+		let stopped = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const poll = async (id: string) => {
+			try {
+				const next = await api.github.getLogin(id);
+				if (stopped) return;
+				setLogin(next);
+				if (next.status === "starting" || next.status === "waiting")
+					timer = setTimeout(() => void poll(id), POLL_MS);
+			} catch (cause) {
+				if (!stopped) setError(errorText(cause));
+			}
+		};
+		void api.github.startLogin().then(
+			started => {
+				if (stopped) return;
+				setLogin(started);
+				timer = setTimeout(() => void poll(started.id), POLL_MS);
+			},
+			cause => setError(errorText(cause)),
+		);
+		return () => {
+			stopped = true;
+			clearTimeout(timer);
+		};
+	}, []);
+
+	const active = login?.status === "starting" || login?.status === "waiting";
+	const close = () => {
+		if (login && active) void api.github.cancelLogin(login.id).catch(() => {});
+		props.onClose();
+	};
+
+	return (
+		<Sheet title="Sign in with GitHub" onClose={close}>
+			<ErrorNotice error={error} />
+			{!login || login.status === "starting" ? <p className="note">Requesting a device code from GitHub…</p> : null}
+
+			{login?.status === "waiting" && login.url && (
+				<div className="section">
+					<p>Open GitHub, enter this code to authorize the hub, then come back here.</p>
+					{login.userCode && <div className="token-reveal">{login.userCode}</div>}
+					<a className="btn primary block" href={login.url} target="_blank" rel="noopener noreferrer">
+						Open GitHub
+					</a>
+					<p className="note">Waiting for you to approve on GitHub…</p>
+				</div>
+			)}
+
+			{login?.status === "done" && (
+				<>
+					<p>
+						Signed in{login.account ? ` as @${login.account.login}` : ""}. Sessions can now commit, push and open
+						pull requests with this account.
+					</p>
+					<button type="button" className="btn primary block" onClick={() => props.onDone(login.account)}>
+						Done
+					</button>
+				</>
+			)}
+			{(login?.status === "failed" || login?.status === "cancelled") && (
+				<>
+					<ErrorNotice error={login.error ?? "GitHub sign-in did not finish."} />
 					<button type="button" className="btn block" onClick={props.onClose}>
 						Close
 					</button>

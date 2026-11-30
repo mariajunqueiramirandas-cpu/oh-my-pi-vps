@@ -6,6 +6,7 @@ import type { Server } from "bun";
 import { websocket } from "hono/bun";
 import { AuthLimiter, TicketService, TokenService } from "./auth";
 import { CredentialService } from "./credentials";
+import { GithubService } from "./github";
 import { LoginService } from "./logins";
 import type { ResolvedHubConfig } from "./config";
 import { EnvironmentService } from "./environments";
@@ -27,6 +28,8 @@ export interface StartHubOptions {
 	ui?: boolean;
 	/** Replaces `fetch` for sign-in providers (tests). */
 	loginFetch?: FetchImpl;
+	/** Minimum GitHub device-flow poll interval in ms (tests). */
+	githubMinPollMs?: number;
 }
 
 export interface RunningHub {
@@ -53,7 +56,14 @@ export async function startHub(config: ResolvedHubConfig, options: StartHubOptio
 	const tokens = new TokenService(store);
 	const tickets = new TicketService();
 	const runtime = options.runtime ?? createRuntime(config.runtime);
-	const repos = new RepoService(store, config.dataDir, config.git.timeoutMs);
+	const github = new GithubService(store, config.github, {
+		fetch: options.loginFetch,
+		minPollMs: options.githubMinPollMs,
+	});
+	const repos = new RepoService(store, config.dataDir, config.git.timeoutMs, {
+		gitEnv: () => github.gitEnv(),
+		webUrl: config.github.webUrl,
+	});
 	const environments = new EnvironmentService(config, store, runtime);
 	const profile = new ProfileService(store, config.dataDir);
 	const secrets = new SecretService(store);
@@ -73,6 +83,7 @@ export async function startHub(config: ResolvedHubConfig, options: StartHubOptio
 		notifier: options.notifier ?? createNotifier(config.notify),
 		profile,
 		secrets,
+		github,
 		credentials,
 		sandboxHubUrl,
 	});
@@ -90,6 +101,7 @@ export async function startHub(config: ResolvedHubConfig, options: StartHubOptio
 		sessions,
 		profile,
 		secrets,
+		github,
 		credentials,
 		logins,
 		ui: options.ui,
@@ -114,6 +126,7 @@ export async function startHub(config: ResolvedHubConfig, options: StartHubOptio
 		stop() {
 			stopped ??= (async () => {
 				await server.stop(true);
+				await github.shutdown();
 				await logins.shutdown();
 				await sessions.shutdown();
 				await credentials.close();

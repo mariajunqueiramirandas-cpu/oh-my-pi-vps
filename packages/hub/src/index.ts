@@ -5,6 +5,7 @@ export * from "./environments";
 export * from "./errors";
 export * from "./events";
 export * from "./git";
+export * from "./github";
 export * from "./notify";
 export * from "./repos";
 export * from "./sandbox";

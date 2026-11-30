@@ -3,22 +3,31 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { HubError } from "./errors";
-import { assertRemoteUrl, ensureMirror, fetchMirror, repoNameFromUrl } from "./git";
+import { assertRemoteUrl, ensureMirror, fetchMirror, normalizeRepoUrl, repoNameFromUrl } from "./git";
 import { KeyedSerial, newId } from "./ids";
 import type { HubStore, RepoRow } from "./store";
+
+export interface RepoServiceOptions {
+	gitEnv?: () => Record<string, string>;
+	webUrl?: string;
+}
 
 export class RepoService {
 	readonly #store: HubStore;
 	readonly #mirrorRoot: string;
 	readonly #timeoutMs: number;
+	readonly #gitEnv: () => Record<string, string>;
+	readonly #webUrl: string;
 	/** Serializes git operations per mirror: fetch, bundle import and push must not interleave. */
 	readonly locks = new KeyedSerial();
 	readonly #pending = new Map<string, Promise<void>>();
 
-	constructor(store: HubStore, dataDir: string, timeoutMs: number) {
+	constructor(store: HubStore, dataDir: string, timeoutMs: number, options: RepoServiceOptions = {}) {
 		this.#store = store;
 		this.#mirrorRoot = path.join(dataDir, "mirrors");
 		this.#timeoutMs = timeoutMs;
+		this.#gitEnv = options.gitEnv ?? (() => ({}));
+		this.#webUrl = options.webUrl ?? "https://github.com";
 	}
 
 	list(): RepoRow[] {
@@ -36,7 +45,8 @@ export class RepoService {
 	}
 
 	/** Register a repository and start mirroring it in the background. */
-	add(url: string, name?: string): RepoRow {
+	add(rawUrl: string, name?: string): RepoRow {
+		const url = normalizeRepoUrl(rawUrl, this.#webUrl);
 		try {
 			assertRemoteUrl(url);
 		} catch (error) {
@@ -80,7 +90,7 @@ export class RepoService {
 			this.#store.updateRepo(id, { status: "cloning", error: null });
 			await this.#mirror(this.get(id));
 		} else {
-			await this.locks.run(id, () => fetchMirror(this.mirrorPath(id), this.#timeoutMs));
+			await this.locks.run(id, () => fetchMirror(this.mirrorPath(id), this.#timeoutMs, this.#gitEnv()));
 			this.#store.updateRepo(id, { fetchedAt: Date.now() });
 		}
 		return this.get(id);
@@ -106,7 +116,12 @@ export class RepoService {
 	#mirror(repo: RepoRow): Promise<void> {
 		return this.locks.run(repo.id, async () => {
 			try {
-				const { defaultBranch } = await ensureMirror(repo.url, this.mirrorPath(repo.id), this.#timeoutMs);
+				const { defaultBranch } = await ensureMirror(
+					repo.url,
+					this.mirrorPath(repo.id),
+					this.#timeoutMs,
+					this.#gitEnv(),
+				);
 				this.#store.updateRepo(repo.id, { status: "ready", error: null, defaultBranch, fetchedAt: Date.now() });
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
