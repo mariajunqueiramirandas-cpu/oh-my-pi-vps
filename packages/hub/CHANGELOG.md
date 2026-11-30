@@ -14,3 +14,7 @@
 - Added subscription sign-in from the phone (Mistral Vibe, Claude Pro/Max, ChatGPT, Copilot and every other omp sign-in), kept in an embedded auth broker that agents use through the hub without ever holding refresh tokens.
 - Added toolkit images: omp extension packages an image ships under `/opt/omp/extensions` (MCP servers, skills, rules) and its `PI_CONFIG_FILES` defaults reach every session that uses it.
 - Added a reverse-engineering environment image with REA's MCP server and skill, Ghidra 12.2, JADX, Apktool, Binwalk, Unblob, Rizin, WABT, Wakaru, pwntools and TShark, preconfigured and pinned by checksum.
+
+### Fixed
+
+- Rendered GFM Markdown (headings, bold, emphasis, strikethrough, lists, task items, blockquotes, tables, code fences and safe external links) in the web transcript and thinking blocks instead of showing raw Markdown syntax ([#2](https://github.com/mariajunqueiramirandas-cpu/oh-my-pi-vps/pull/2) by [@mariajunqueiramirandas-cpu](https://github.com/mariajunqueiramirandas-cpu)).
