@@ -459,6 +459,10 @@ export class HubStore {
 			.run({ key, value: JSON.stringify(value), at });
 	}
 
+	deleteSetting(key: string): boolean {
+		return this.db.query("DELETE FROM settings WHERE key = $key").run({ key }).changes > 0;
+	}
+
 	// ── secrets (values never leave the hub except into sandboxes) ──────────
 
 	listSecrets(): SecretRow[] {

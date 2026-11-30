@@ -24,6 +24,7 @@ import type { HubEvent } from "../events";
 import { listModels, listProviders } from "../catalog";
 import { ProfilePatch, type ProfileService, type SecretService, THINKING_LEVELS } from "../profile";
 import type { CredentialService } from "../credentials";
+import type { GithubService } from "../github";
 import type { LoginService } from "../logins";
 import type { RepoService } from "../repos";
 import { BROKER_PROXY_PREFIX, proxyBrokerRequest } from "./broker-proxy";
@@ -57,6 +58,7 @@ export interface HubServices {
 	sessions: SessionManager;
 	profile: ProfileService;
 	secrets: SecretService;
+	github: GithubService;
 	credentials: CredentialService;
 	logins: LoginService;
 	/** Serve the web UI at `/` (default true). */
@@ -303,6 +305,14 @@ const settingsRoutes = new Hono<HubEnv>()
 		return c.json(c.var.services.logins.answer(c.req.param("id"), input.inputId, input.value));
 	})
 	.delete("/logins/:id", c => c.json(c.var.services.logins.cancel(c.req.param("id"))))
+	.get("/github", c => c.json(c.var.services.github.status()))
+	.post("/github/login", c => c.json(c.var.services.github.startLogin(), 202))
+	.get("/github/login/:id", c => c.json(c.var.services.github.getLogin(c.req.param("id"))))
+	.delete("/github/login/:id", c => c.json(c.var.services.github.cancelLogin(c.req.param("id"))))
+	.delete("/github", c => {
+		c.var.services.github.signOut();
+		return c.json({ deleted: true });
+	})
 	.get("/catalog/providers/:id/models", c => c.json(listModels(c.req.param("id"))));
 
 const tokenRoutes = new Hono<HubEnv>()
@@ -316,13 +326,13 @@ const tokenRoutes = new Hono<HubEnv>()
 const apiRoutes = new Hono<HubEnv>()
 	.use("*", requireToken)
 	.get("/info", c => {
-		const { config, runtime } = c.var.services;
+		const { config, runtime, github } = c.var.services;
 		return c.json({
 			version: VERSION,
 			runtime: runtime.kind,
 			sandboxed: runtime.isolated,
 			publicUrl: config.publicUrl ?? null,
-			github: config.github !== undefined,
+			github: github.status().connected,
 			thinkingLevels: THINKING_LEVELS,
 		});
 	})

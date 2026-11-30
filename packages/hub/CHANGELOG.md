@@ -13,6 +13,7 @@
 - Added failed-login throttling behind a reverse proxy (`listen.trustProxy`), a strict content security policy, and sign-in links that open the web app.
 - Added subscription sign-in from the phone (Mistral Vibe, Claude Pro/Max, ChatGPT, Copilot and every other omp sign-in), kept in an embedded auth broker that agents use through the hub without ever holding refresh tokens.
 - Added toolkit images: omp extension packages an image ships under `/opt/omp/extensions` (MCP servers, skills, rules) and its `PI_CONFIG_FILES` defaults reach every session that uses it.
+- Added GitHub sign-in (device flow from Settings, or `GITHUB_TOKEN`) so the hub can fetch private repositories, publish branches and open pull requests, and so agent sessions can commit as you and `git push` from their checkout.
 - Added a reverse-engineering environment image with REA's MCP server and skill, Ghidra 12.2, JADX, Apktool, Binwalk, Unblob, Rizin, WABT, Wakaru, pwntools and TShark, preconfigured and pinned by checksum.
 - Added repository environment setup runs (`Set up environment` on a repository) where an agent installs dependencies, warms caches, and saves a per-repository environment and warm workspace seed that future sessions inherit automatically ([#3](https://github.com/mariajunqueiramirandas-cpu/oh-my-pi-vps/pull/3) by [@mariajunqueiramirandas-cpu](https://github.com/mariajunqueiramirandas-cpu)).
 

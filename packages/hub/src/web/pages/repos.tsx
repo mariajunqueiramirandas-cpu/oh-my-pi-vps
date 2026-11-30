@@ -119,15 +119,15 @@ function AddRepo(props: { onClose(): void; onAdded(): void }) {
 				}}
 			>
 				<Field
-					label="Clone URL"
-					hint="Private repositories use the server's own git credentials (an SSH key or credential helper for the hub's user)."
+					label="Repository"
+					hint="A GitHub owner/repo or any git clone URL. Private GitHub repositories use your GitHub sign-in from Settings."
 				>
 					<input
 						className="input mono"
 						inputMode="url"
 						autoCapitalize="off"
 						spellCheck={false}
-						placeholder="git@github.com:you/project.git"
+						placeholder="you/project or https://github.com/you/project.git"
 						value={url}
 						onChange={event => setUrl(event.target.value)}
 					/>

@@ -51,6 +51,10 @@ export function assertContractConformance() {
 		Fits<Ok<(typeof client.api.logins)[":id"]["$get"]>, Wire.LoginView>,
 		Fits<Ok<(typeof client.api.logins)[":id"]["input"]["$post"]>, Wire.LoginView>,
 		Fits<Ok<(typeof client.api.logins)[":id"]["$delete"]>, Wire.LoginView>,
+		Fits<Ok<typeof client.api.github.$get>, Wire.GithubStatus>,
+		Fits<InferResponseType<typeof client.api.github.login.$post, 202>, Wire.GithubLoginView>,
+		Fits<Ok<(typeof client.api.github.login)[":id"]["$get"]>, Wire.GithubLoginView>,
+		Fits<Ok<(typeof client.api.github.login)[":id"]["$delete"]>, Wire.GithubLoginView>,
 		// What the UI sends must be what the routes accept.
 		Fits<Wire.CreateSessionInput, Body<typeof client.api.sessions.$post>>,
 		Fits<Wire.SetupRepoInput, Body<(typeof client.api.repos)[":id"]["setup"]["$post"]>>,

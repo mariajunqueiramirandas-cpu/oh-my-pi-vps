@@ -126,11 +126,23 @@ export const HubConfig = type({
 		"=",
 		() => ({ author: { name: "omp-hub", email: "omp-hub@localhost" }, timeoutMs: 600_000 }),
 	],
-	"github?": type({
-		tokenEnv: "string = 'GITHUB_TOKEN'",
-		apiUrl: "string = 'https://api.github.com'",
-		"+": "reject",
-	}),
+	github: [
+		type({
+			/** OAuth app client id for the GitHub device flow; defaults to GitHub CLI's public client. */
+			clientId: "string = '178c6fc778ccc68e1d6a'",
+			tokenEnv: "string = 'GITHUB_TOKEN'",
+			apiUrl: "string = 'https://api.github.com'",
+			webUrl: "string = 'https://github.com'",
+			"+": "reject",
+		}),
+		"=",
+		() => ({
+			clientId: "178c6fc778ccc68e1d6a",
+			tokenEnv: "GITHUB_TOKEN",
+			apiUrl: "https://api.github.com",
+			webUrl: "https://github.com",
+		}),
+	],
 	secrets: [type({ allow: ["string[]", "=", () => []], "+": "reject" }), "=", () => ({ allow: [] })],
 	subscriptions: [
 		type({
