@@ -7,6 +7,8 @@
  * response fits these shapes, so drift fails `bun check`, not the phone.
  */
 
+export type SessionKind = "work" | "setup";
+
 export type SessionStatus =
 	| "provisioning"
 	| "starting"
@@ -59,6 +61,7 @@ export type DialogAnswer =
 
 export interface SessionView {
 	id: string;
+	kind: SessionKind;
 	title: string | null;
 	repoId: string;
 	repoName: string;
@@ -72,6 +75,7 @@ export interface SessionView {
 	startCount: number;
 	publishedSha: string | null;
 	pullRequestUrl: string | null;
+	setupAppliedAt: number | null;
 	createdAt: number;
 	updatedAt: number;
 	lastActivityAt: number;
@@ -110,6 +114,9 @@ export interface RepoView {
 	name: string;
 	url: string;
 	defaultBranch: string | null;
+	environmentId: string | null;
+	setupAt: number | null;
+	setupSessionId: string | null;
 	status: "cloning" | "ready" | "error";
 	error: string | null;
 	createdAt: number;
@@ -196,12 +203,26 @@ export interface HubInfo {
 
 export interface CreateSessionInput {
 	repoId: string;
+	kind?: SessionKind;
 	environmentId?: string;
 	baseRef?: string;
 	branch?: string;
 	title?: string;
 	model?: string;
 	prompt?: string;
+}
+
+export interface SetupRepoInput {
+	environmentId?: string;
+	baseRef?: string;
+	model?: string;
+	prompt?: string;
+}
+
+export interface ApplySetupResult {
+	session: SessionView;
+	repo: RepoView;
+	environment: EnvironmentView;
 }
 
 export interface PromptInput {

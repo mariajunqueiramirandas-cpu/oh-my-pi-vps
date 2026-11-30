@@ -21,6 +21,7 @@ export function SessionRow(props: { session: SessionView }) {
 				<span className="title">{session.title ?? session.branch}</span>
 				<span className="sub">
 					<span>{session.repoName}</span>
+					{session.kind === "setup" && <span>Environment setup</span>}
 					<span className="mono">{session.branch}</span>
 				</span>
 			</span>
@@ -86,7 +87,7 @@ function NewSession(props: { onClose(): void }) {
 	const environments = useResource(() => api.environments.list(), []);
 	const ready = (repos.data ?? []).filter(repo => repo.status === "ready");
 	const [repoId, setRepoId] = useState("");
-	const [environmentId, setEnvironmentId] = useState("default");
+	const [environmentId, setEnvironmentId] = useState("");
 	const [title, setTitle] = useState("");
 	const [baseRef, setBaseRef] = useState("");
 	const [model, setModel] = useState("");
@@ -94,6 +95,7 @@ function NewSession(props: { onClose(): void }) {
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
 	const repo = ready.find(item => item.id === repoId) ?? ready[0];
+	const selectedEnvironmentId = environmentId || repo?.environmentId || "default";
 
 	const create = async () => {
 		if (!repo) return;
@@ -102,7 +104,7 @@ function NewSession(props: { onClose(): void }) {
 		try {
 			const session = await api.sessions.create({
 				repoId: repo.id,
-				environmentId,
+				environmentId: selectedEnvironmentId,
 				...(title.trim() ? { title: title.trim() } : {}),
 				...(baseRef.trim() ? { baseRef: baseRef.trim() } : {}),
 				...(model.trim() ? { model: model.trim() } : {}),
@@ -170,7 +172,7 @@ function NewSession(props: { onClose(): void }) {
 					<Field label="Environment">
 						<select
 							className="select"
-							value={environmentId}
+							value={selectedEnvironmentId}
 							onChange={event => setEnvironmentId(event.target.value)}
 						>
 							{(environments.data ?? []).map(environment => (

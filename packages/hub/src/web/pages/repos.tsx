@@ -1,8 +1,8 @@
-import { Plus, RefreshCw } from "lucide-react";
+import { Plus, RefreshCw, Wrench } from "lucide-react";
 import { useState } from "react";
 import type { RepoView } from "../../contract";
 import { api, errorText } from "../api";
-import { useInterval, useResource, useToast } from "../hooks";
+import { navigate, useInterval, useResource, useToast } from "../hooks";
 import { ErrorNotice, Field, relativeTime, Sheet, Toast, TopBar } from "../ui";
 
 export function ReposPage() {
@@ -49,6 +49,7 @@ export function ReposPage() {
 										<span className="title">{repo.name}</span>
 										<span className="sub">
 											<span className="mono">{repo.url}</span>
+											{repo.environmentId && <span>env: {repo.environmentId}</span>}
 										</span>
 									</span>
 									<span className="end">
@@ -154,11 +155,49 @@ function RepoSheet(props: { repo: RepoView; onClose(): void; onChanged(message: 
 			setBusy(false);
 		}
 	};
+	const startSetup = async () => {
+		setBusy(true);
+		setError(null);
+		try {
+			const session = await api.repos.setup(props.repo.id);
+			props.onClose();
+			navigate(`/sessions/${session.id}`);
+		} catch (cause) {
+			setError(errorText(cause));
+		} finally {
+			setBusy(false);
+		}
+	};
 	return (
 		<Sheet title={props.repo.name} onClose={props.onClose}>
 			<p className="mono">{props.repo.url}</p>
+			{props.repo.setupAt ? (
+				<p className="notice">
+					Prepared environment <code>{props.repo.environmentId ?? "default"}</code> · updated{" "}
+					{relativeTime(props.repo.setupAt)}
+					{props.repo.setupSessionId ? (
+						<>
+							{" "}
+							·{" "}
+							<a href={`#/sessions/${props.repo.setupSessionId}`} onClick={props.onClose}>
+								view setup run
+							</a>
+						</>
+					) : null}
+				</p>
+			) : (
+				<p className="notice">
+					Run an environment setup session to install dependencies, warm caches, and save a ready-to-use
+					environment for this repository.
+				</p>
+			)}
 			<ErrorNotice error={error} />
 			<div className="row-actions">
+				{props.repo.status === "ready" && (
+					<button type="button" className="btn primary" disabled={busy} onClick={() => void startSetup()}>
+						<Wrench size={16} /> {props.repo.setupAt ? "Re-run setup" : "Set up environment"}
+					</button>
+				)}
 				<button
 					type="button"
 					className="btn"

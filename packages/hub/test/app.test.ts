@@ -162,6 +162,29 @@ describe("hub API", () => {
 			value: "b",
 		});
 	});
+
+	test("starting a repo setup run over the API provisions a setup session and applies it to the repo", async () => {
+		const { client, hub: running, temp: root } = await boot();
+		const origin = await createOrigin(root.path());
+		const repo = unwrap(await (await client.api.repos.$post({ json: { url: origin } })).json());
+		await running.services.repos.settled(repo.id);
+
+		const response = await client.api.repos[":id"].setup.$post({
+			param: { id: repo.id },
+			json: { prompt: "Install dependencies" },
+		});
+		expect(response.status).toBe(202);
+		const setupSession = unwrap(await response.json());
+		expect(setupSession.kind).toBe("setup");
+		await running.services.sessions.settled(setupSession.id);
+		await until(() => running.services.repos.get(repo.id).setupAt !== null);
+
+		const applied = unwrap(
+			await (await client.api.sessions[":id"]["apply-setup"].$post({ param: { id: setupSession.id } })).json(),
+		);
+		expect(applied.repo.environmentId).toBe(applied.environment.id);
+		expect(applied.session.setupAppliedAt).toBeNumber();
+	});
 });
 
 describe("environments API", () => {

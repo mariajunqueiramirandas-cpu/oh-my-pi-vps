@@ -5,6 +5,7 @@
  */
 import type {
 	AgentProfile,
+	ApplySetupResult,
 	CreateSessionInput,
 	DialogAnswer,
 	DiffResult,
@@ -21,6 +22,7 @@ import type {
 	RepoView,
 	SecretInfo,
 	SessionView,
+	SetupRepoInput,
 	ShellResult,
 	StreamFrame,
 	SubscriptionProvider,
@@ -126,12 +128,14 @@ export const api = {
 			request<PublishResult>("POST", at("sessions", id, "publish"), input),
 		pullRequest: (id: string, input: { title?: string; body?: string; message?: string }) =>
 			request<PullRequestResult>("POST", at("sessions", id, "pull-request"), input),
+		applySetup: (id: string) => request<ApplySetupResult>("POST", at("sessions", id, "apply-setup")),
 		ticket: (id: string) => request<{ ticket: string; expiresAt: number }>("POST", at("sessions", id, "ticket")),
 	},
 	repos: {
 		list: () => request<RepoView[]>("GET", at("repos")),
 		add: (url: string) => request<RepoView>("POST", at("repos"), { url }),
 		refresh: (id: string) => request<RepoView>("POST", at("repos", id, "refresh")),
+		setup: (id: string, input: SetupRepoInput = {}) => request<SessionView>("POST", at("repos", id, "setup"), input),
 		remove: (id: string) => request<{ deleted: boolean }>("DELETE", at("repos", id)),
 	},
 	environments: {

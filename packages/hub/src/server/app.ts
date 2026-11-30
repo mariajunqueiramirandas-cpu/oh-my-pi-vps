@@ -42,6 +42,7 @@ import {
 	LoginAnswerBody,
 	RespondBody,
 	SecretBody,
+	SetupRepoBody,
 	StartLoginBody,
 } from "./schemas";
 
@@ -155,6 +156,9 @@ const repoRoutes = new Hono<HubEnv>()
 	})
 	.get("/:id", c => c.json(c.var.services.repos.get(c.req.param("id"))))
 	.post("/:id/refresh", async c => c.json(await c.var.services.repos.refresh(c.req.param("id"))))
+	.post("/:id/setup", body(SetupRepoBody), c =>
+		c.json(c.var.services.sessions.createSetup(c.req.param("id"), c.req.valid("json")), 202),
+	)
 	.delete("/:id", async c => {
 		await c.var.services.repos.remove(c.req.param("id"));
 		return c.json({ deleted: true });
@@ -218,6 +222,7 @@ const sessionRoutes = new Hono<HubEnv>()
 	.post("/:id/pull-request", body(PullRequestBody), async c =>
 		c.json(await c.var.services.sessions.pullRequest(c.req.param("id"), c.req.valid("json"))),
 	)
+	.post("/:id/apply-setup", async c => c.json(await c.var.services.sessions.applySetup(c.req.param("id"))))
 	.post("/:id/ticket", c => {
 		const { sessions, tickets } = c.var.services;
 		const id = c.req.param("id");

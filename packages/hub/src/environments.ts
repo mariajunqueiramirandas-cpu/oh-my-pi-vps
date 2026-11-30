@@ -58,6 +58,11 @@ export class EnvironmentService {
 		return views;
 	}
 
+	has(id: string): boolean {
+		if (this.#config.environments[id]) return true;
+		return this.#store.listEnvironments().some(candidate => candidate.id === id);
+	}
+
 	get(id: string): EnvironmentView {
 		const fromConfig = this.#config.environments[id];
 		if (fromConfig) return this.#view(id, "config", fromConfig);
