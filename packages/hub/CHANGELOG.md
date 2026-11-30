@@ -17,4 +17,4 @@
 
 ### Fixed
 
-- Rendered GFM Markdown (headings, bold, emphasis, strikethrough, lists, task items, blockquotes, tables, code fences and safe external links) in the web transcript and thinking blocks instead of showing raw Markdown syntax.
+- Rendered GFM Markdown (headings, bold, emphasis, strikethrough, lists, task items, blockquotes, tables, code fences and safe external links) in the web transcript and thinking blocks instead of showing raw Markdown syntax ([#2](https://github.com/mariajunqueiramirandas-cpu/oh-my-pi-vps/pull/2) by [@mariajunqueiramirandas-cpu](https://github.com/mariajunqueiramirandas-cpu)).
