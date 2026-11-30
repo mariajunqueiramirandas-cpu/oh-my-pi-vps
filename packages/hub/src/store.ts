@@ -13,11 +13,16 @@ export interface RepoRow {
 	name: string;
 	url: string;
 	defaultBranch: string | null;
+	environmentId: string | null;
+	setupAt: number | null;
+	setupSessionId: string | null;
 	status: RepoStatus;
 	error: string | null;
 	createdAt: number;
 	fetchedAt: number | null;
 }
+
+export type SessionKind = "work" | "setup";
 
 export type SessionStatus =
 	| "provisioning"
@@ -41,6 +46,7 @@ export const LIVE_STATUSES: readonly SessionStatus[] = [
 
 export interface SessionRow {
 	id: string;
+	kind: SessionKind;
 	title: string | null;
 	repoId: string;
 	environmentId: string;
@@ -54,6 +60,7 @@ export interface SessionRow {
 	startCount: number;
 	publishedSha: string | null;
 	pullRequestUrl: string | null;
+	setupAppliedAt: number | null;
 	createdAt: number;
 	updatedAt: number;
 	lastActivityAt: number;
@@ -131,6 +138,13 @@ const MIGRATIONS: string[] = [
 		updated_at INTEGER NOT NULL
 	);
 	`,
+	`
+	ALTER TABLE repos ADD COLUMN environment_id TEXT;
+	ALTER TABLE repos ADD COLUMN setup_at INTEGER;
+	ALTER TABLE repos ADD COLUMN setup_session_id TEXT;
+	ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'work';
+	ALTER TABLE sessions ADD COLUMN setup_applied_at INTEGER;
+	`,
 ];
 
 export interface SecretRow {
@@ -144,6 +158,9 @@ interface RawRepo {
 	name: string;
 	url: string;
 	default_branch: string | null;
+	environment_id: string | null;
+	setup_at: number | null;
+	setup_session_id: string | null;
 	status: RepoStatus;
 	error: string | null;
 	created_at: number;
@@ -152,6 +169,7 @@ interface RawRepo {
 
 interface RawSession {
 	id: string;
+	kind: SessionKind;
 	title: string | null;
 	repo_id: string;
 	environment_id: string;
@@ -164,6 +182,7 @@ interface RawSession {
 	start_count: number;
 	published_sha: string | null;
 	pull_request_url: string | null;
+	setup_applied_at: number | null;
 	created_at: number;
 	updated_at: number;
 	last_activity_at: number;
@@ -190,6 +209,9 @@ function toRepo(row: RawRepo): RepoRow {
 		name: row.name,
 		url: row.url,
 		defaultBranch: row.default_branch,
+		environmentId: row.environment_id,
+		setupAt: row.setup_at,
+		setupSessionId: row.setup_session_id,
 		status: row.status,
 		error: row.error,
 		createdAt: row.created_at,
@@ -200,6 +222,7 @@ function toRepo(row: RawRepo): RepoRow {
 function toSession(row: RawSession): SessionRow {
 	return {
 		id: row.id,
+		kind: row.kind ?? "work",
 		title: row.title,
 		repoId: row.repo_id,
 		environmentId: row.environment_id,
@@ -212,6 +235,7 @@ function toSession(row: RawSession): SessionRow {
 		startCount: row.start_count,
 		publishedSha: row.published_sha,
 		pullRequestUrl: row.pull_request_url,
+		setupAppliedAt: row.setup_applied_at,
 		createdAt: row.created_at,
 		updatedAt: row.updated_at,
 		lastActivityAt: row.last_activity_at,
@@ -225,6 +249,7 @@ function toToken(row: RawToken): TokenRow {
 /** Columns a session update may change, keyed by their row field name. */
 const SESSION_COLUMNS = {
 	title: "title",
+	environmentId: "environment_id",
 	baseCommit: "base_commit",
 	model: "model",
 	status: "status",
@@ -232,6 +257,7 @@ const SESSION_COLUMNS = {
 	startCount: "start_count",
 	publishedSha: "published_sha",
 	pullRequestUrl: "pull_request_url",
+	setupAppliedAt: "setup_applied_at",
 	lastActivityAt: "last_activity_at",
 } as const satisfies Partial<Record<keyof SessionRow, string>>;
 
@@ -239,6 +265,9 @@ export type SessionPatch = Partial<Pick<SessionRow, keyof typeof SESSION_COLUMNS
 
 const REPO_COLUMNS = {
 	defaultBranch: "default_branch",
+	environmentId: "environment_id",
+	setupAt: "setup_at",
+	setupSessionId: "setup_session_id",
 	status: "status",
 	error: "error",
 	fetchedAt: "fetched_at",
@@ -303,8 +332,8 @@ export class HubStore {
 	insertRepo(row: RepoRow): void {
 		this.db
 			.query(
-				`INSERT INTO repos (id, name, url, default_branch, status, error, created_at, fetched_at)
-				 VALUES ($id, $name, $url, $defaultBranch, $status, $error, $createdAt, $fetchedAt)`,
+				`INSERT INTO repos (id, name, url, default_branch, environment_id, setup_at, setup_session_id, status, error, created_at, fetched_at)
+				 VALUES ($id, $name, $url, $defaultBranch, $environmentId, $setupAt, $setupSessionId, $status, $error, $createdAt, $fetchedAt)`,
 			)
 			.run({ ...row });
 	}
@@ -355,7 +384,11 @@ export class HubStore {
 	}
 
 	deleteEnvironment(id: string): boolean {
-		return this.db.query("DELETE FROM environments WHERE id = $id").run({ id }).changes > 0;
+		const removed = this.db.query("DELETE FROM environments WHERE id = $id").run({ id }).changes > 0;
+		if (removed) {
+			this.db.query("UPDATE repos SET environment_id = NULL WHERE environment_id = $id").run({ id });
+		}
+		return removed;
 	}
 
 	// ── sessions ────────────────────────────────────────────────────────────
@@ -363,10 +396,10 @@ export class HubStore {
 	insertSession(row: SessionRow): void {
 		this.db
 			.query(
-				`INSERT INTO sessions (id, title, repo_id, environment_id, base_ref, base_commit, branch, model, status, error,
-					start_count, published_sha, pull_request_url, created_at, updated_at, last_activity_at)
-				 VALUES ($id, $title, $repoId, $environmentId, $baseRef, $baseCommit, $branch, $model, $status, $error,
-					$startCount, $publishedSha, $pullRequestUrl, $createdAt, $updatedAt, $lastActivityAt)`,
+				`INSERT INTO sessions (id, kind, title, repo_id, environment_id, base_ref, base_commit, branch, model, status, error,
+					start_count, published_sha, pull_request_url, setup_applied_at, created_at, updated_at, last_activity_at)
+				 VALUES ($id, $kind, $title, $repoId, $environmentId, $baseRef, $baseCommit, $branch, $model, $status, $error,
+					$startCount, $publishedSha, $pullRequestUrl, $setupAppliedAt, $createdAt, $updatedAt, $lastActivityAt)`,
 			)
 			.run({ ...row });
 	}
@@ -402,6 +435,7 @@ export class HubStore {
 	}
 
 	deleteSession(id: string): void {
+		this.db.query("UPDATE repos SET setup_session_id = NULL WHERE setup_session_id = $id").run({ id });
 		this.db.query("DELETE FROM sessions WHERE id = $id").run({ id });
 	}
 

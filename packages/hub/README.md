@@ -100,7 +100,7 @@ It prints a QR code. Scan it: the link opens the web app and signs this phone in
 | --- | --- |
 | Sessions | See what each agent is doing. A session that needs your answer is highlighted and sorted first. |
 | A session | Read the conversation, answer the agent's questions, send messages (after the current step or as an interruption), stop it, view the diff, push the branch, open a pull request, run a command. |
-| Repositories | Add repositories by clone URL; the hub mirrors them. |
+| Repositories | Add repositories by clone URL; the hub mirrors them. Run **Set up environment** on a repository to have an agent install dependencies, warm caches and save a prepared environment and warm workspace seed for future sessions. |
 | Settings | Default model and thinking effort, API keys, instructions, always-on rules, rules for specific files, advanced omp settings and custom providers, environments, devices. |
 
 ### Subscriptions (Mistral Vibe, Claude Pro/Max, ChatGPT, Copilot, …)
@@ -210,7 +210,7 @@ Every `/api` route needs `Authorization: Bearer <token>`; errors are `{ "error":
 | --- | --- |
 | `GET /healthz` | Liveness, no auth |
 | `GET /api/info` | Version, runtime, sandboxing, thinking levels |
-| `GET/POST /api/repos`, `GET/DELETE /api/repos/:id`, `POST /api/repos/:id/refresh` | Repositories |
+| `GET/POST /api/repos`, `GET/DELETE /api/repos/:id`, `POST /api/repos/:id/{refresh,setup}` | Repositories and environment setup runs |
 | `GET /api/environments`, `GET/PUT/DELETE /api/environments/:id`, `POST /api/environments/:id/build` | Environments |
 | `GET/POST /api/sessions`, `GET/DELETE /api/sessions/:id` | Sessions |
 | `POST /api/sessions/:id/{start,stop,abort}` | Lifecycle |
@@ -218,7 +218,7 @@ Every `/api` route needs `Authorization: Bearer <token>`; errors are `{ "error":
 | `POST /api/sessions/:id/respond` | `{ requestId, answer }` for a pending question |
 | `POST /api/sessions/:id/bash` | `{ command, timeoutMs? }` |
 | `GET /api/sessions/:id/{messages,diff,events}` | Transcript, changes since start, event backlog |
-| `POST /api/sessions/:id/{publish,pull-request}` | Push the branch; open a pull request |
+| `POST /api/sessions/:id/{publish,pull-request,apply-setup}` | Push the branch; open a pull request; save setup to the repository |
 | `POST /api/sessions/:id/ticket` → `GET /api/sessions/:id/stream?ticket=…&since=n` | Live events over WebSocket |
 | `GET/PUT /api/profile`, `POST /api/profile/apply` | Agent settings; restart idle sessions |
 | `GET /api/secrets`, `PUT/DELETE /api/secrets/:name` | API keys (values are write-only) |

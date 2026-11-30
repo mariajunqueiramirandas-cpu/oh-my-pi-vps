@@ -10,6 +10,7 @@ import type { HubStore, RepoRow } from "./store";
 export class RepoService {
 	readonly #store: HubStore;
 	readonly #mirrorRoot: string;
+	readonly #seedRoot: string;
 	readonly #timeoutMs: number;
 	/** Serializes git operations per mirror: fetch, bundle import and push must not interleave. */
 	readonly locks = new KeyedSerial();
@@ -18,6 +19,7 @@ export class RepoService {
 	constructor(store: HubStore, dataDir: string, timeoutMs: number) {
 		this.#store = store;
 		this.#mirrorRoot = path.join(dataDir, "mirrors");
+		this.#seedRoot = path.join(dataDir, "repo-seeds");
 		this.#timeoutMs = timeoutMs;
 	}
 
@@ -35,6 +37,11 @@ export class RepoService {
 		return path.join(this.#mirrorRoot, `${id}.git`);
 	}
 
+	/** Prepared warm workspace and `$HOME` seed captured by a setup session for this repository. */
+	seedPath(id: string): string {
+		return path.join(this.#seedRoot, id);
+	}
+
 	/** Register a repository and start mirroring it in the background. */
 	add(url: string, name?: string): RepoRow {
 		try {
@@ -50,6 +57,9 @@ export class RepoService {
 			name: displayName,
 			url,
 			defaultBranch: null,
+			environmentId: null,
+			setupAt: null,
+			setupSessionId: null,
 			status: "cloning",
 			error: null,
 			createdAt: Date.now(),
@@ -92,7 +102,10 @@ export class RepoService {
 			throw new HubError(409, "delete this repository's sessions first; their checkouts borrow its objects");
 		}
 		await this.settled(id);
-		await this.locks.run(id, () => fs.rm(this.mirrorPath(id), { recursive: true, force: true }));
+		await this.locks.run(id, async () => {
+			await fs.rm(this.mirrorPath(id), { recursive: true, force: true });
+			await fs.rm(this.seedPath(id), { recursive: true, force: true });
+		});
 		this.#store.deleteRepo(id);
 	}
 

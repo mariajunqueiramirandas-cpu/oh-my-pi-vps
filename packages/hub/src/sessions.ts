@@ -20,7 +20,7 @@ import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type RpcAgentProcess, RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import type { RpcExtensionUIRequest, RpcExtensionUIResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
-import { isEnoent, logger, parseJsonlLenient, slugify } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, parseJsonlLenient, prompt, slugify } from "@oh-my-pi/pi-utils";
 import type { ResolvedHubConfig } from "./config";
 import type { EnvironmentService, EnvironmentView } from "./environments";
 import { HubError } from "./errors";
@@ -40,10 +40,18 @@ import { hashSecret, KeyedSerial, newId } from "./ids";
 import type { Notification, Notifier } from "./notify";
 import type { CredentialService } from "./credentials";
 import type { ProfileService, SecretService } from "./profile";
+import repoSetupPrompt from "./prompts/repo-setup.md" with { type: "text" };
 import { BROKER_PROXY_PREFIX } from "./server/broker-proxy";
 import type { RepoService } from "./repos";
 import type { SandboxRuntime, SandboxSpec } from "./sandbox";
-import { type HubStore, LIVE_STATUSES, type SessionRow, type SessionStatus } from "./store";
+import {
+	type HubStore,
+	LIVE_STATUSES,
+	type RepoRow,
+	type SessionKind,
+	type SessionRow,
+	type SessionStatus,
+} from "./store";
 
 /** UI requests the agent blocks on until the host answers. */
 const DIALOG_METHODS = new Set<RpcExtensionUIRequest["method"]>([
@@ -67,6 +75,9 @@ const SETUP_TIMEOUT_MS = 30 * 60_000;
 const MAX_DIFF_BYTES = 2 * 1024 * 1024;
 const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
 const HUB_STATE_DIR = ".omp-hub";
+const SETUP_ENV_FILE = "environment.json";
+const WORK_SETUP_ENV_FILE = ".omp-hub-environment.json";
+const HOME_SEED_EXCLUDES = new Set([HUB_STATE_DIR, ".omp", ".ssh", ".git-credentials", ".netrc"]);
 
 /**
  * Runs inside the sandbox before omp: copies the read-only profile into the
@@ -110,6 +121,7 @@ export interface SessionView extends SessionRow {
 
 export interface CreateSessionInput {
 	repoId: string;
+	kind?: SessionKind;
 	environmentId?: string;
 	baseRef?: string;
 	branch?: string;
@@ -117,6 +129,19 @@ export interface CreateSessionInput {
 	model?: string;
 	/** First prompt, sent as soon as the agent is ready. */
 	prompt?: string;
+}
+
+export interface SetupRepoInput {
+	environmentId?: string;
+	baseRef?: string;
+	model?: string;
+	prompt?: string;
+}
+
+export interface ApplySetupResult {
+	session: SessionView;
+	repo: RepoRow;
+	environment: EnvironmentView;
 }
 
 export interface PromptInput {
@@ -161,6 +186,7 @@ interface LiveSession {
 	busy: boolean;
 	/** The agent ran since the last settle, so settling is worth a "finished" notification. */
 	worked: boolean;
+	lastPromptFailed: boolean;
 	stopping: boolean;
 	idleTimer?: NodeJS.Timeout;
 	lastActivityWrite: number;
@@ -175,6 +201,17 @@ interface SessionLayout {
 	outbox: string;
 	/** Hub-owned files for the sandbox (settings overlay); mounted read-only, never sandbox-writable. */
 	hub: string;
+}
+
+export function repoEnvironmentId(repo: Pick<RepoRow, "id" | "name">): string {
+	const slug = slugify(repo.name, { maxLength: 32 }) || "repo";
+	const suffix =
+		repo.id
+			.replace(/^repo_/, "")
+			.replace(/[^a-zA-Z0-9]/g, "")
+			.slice(0, 6)
+			.toLowerCase() || "env";
+	return `repo-${slug}-${suffix}`;
 }
 
 export class SessionManager {
@@ -244,20 +281,28 @@ export class SessionManager {
 		const repo = this.#repos.get(input.repoId);
 		if (repo.status !== "ready")
 			throw new HubError(409, `repository ${repo.name} is ${repo.status}${repo.error ? `: ${repo.error}` : ""}`);
-		const environmentId = input.environmentId ?? "default";
+		const kind: SessionKind = input.kind ?? "work";
+		const repoEnv = repo.environmentId && this.#environments.has(repo.environmentId) ? repo.environmentId : null;
+		const environmentId = input.environmentId ?? repoEnv ?? "default";
 		this.#environments.get(environmentId);
 		const baseRef = input.baseRef ?? repo.defaultBranch ?? "main";
 		if (!isSafeRefName(baseRef)) throw new HubError(422, `invalid base ref: ${baseRef}`);
 		const id = newId("ses");
 		const short = id.slice(4, 10);
+		const title = input.title ?? (kind === "setup" ? `Set up ${repo.name}` : null);
 		const branch =
 			input.branch ??
-			(input.title ? `omp/${slugify(input.title, { maxLength: 40 }) || short}-${short}` : `omp/${short}`);
+			(kind === "setup"
+				? `omp/setup-${short}`
+				: title
+					? `omp/${slugify(title, { maxLength: 40 }) || short}-${short}`
+					: `omp/${short}`);
 		if (!isSafeRefName(branch)) throw new HubError(422, `invalid branch name: ${branch}`);
 		const now = Date.now();
 		const row: SessionRow = {
 			id,
-			title: input.title ?? null,
+			kind,
+			title,
 			repoId: repo.id,
 			environmentId,
 			baseRef,
@@ -269,6 +314,7 @@ export class SessionManager {
 			startCount: 0,
 			publishedSha: null,
 			pullRequestUrl: null,
+			setupAppliedAt: null,
 			createdAt: now,
 			updatedAt: now,
 			lastActivityAt: now,
@@ -279,6 +325,19 @@ export class SessionManager {
 		this.#provisioning.set(id, work);
 		void work.finally(() => this.#provisioning.delete(id));
 		return this.#view(row);
+	}
+
+	/** Launch a repository environment setup run. */
+	createSetup(repoId: string, input: SetupRepoInput = {}): SessionView {
+		return this.create({ repoId, kind: "setup", ...input });
+	}
+
+	/**
+	 * Persist a setup session's prepared environment definition and warm workspace/home
+	 * seed onto its repository so future sessions on that repository start ready.
+	 */
+	applySetup(id: string): Promise<ApplySetupResult> {
+		return this.#locks.run(id, () => this.#applySetupUnlocked(id, { strict: true }));
 	}
 
 	/** Wait for background provisioning, if any. */
@@ -502,11 +561,12 @@ export class SessionManager {
 
 	// ── internals ───────────────────────────────────────────────────────────
 
-	async #provision(id: string, initialPrompt: string | undefined): Promise<void> {
+	async #provision(id: string, inputPrompt: string | undefined): Promise<void> {
 		const row = this.#row(id);
 		const repo = this.#repos.get(row.repoId);
 		const layout = this.#layout(id);
 		const say = (line: string) => this.#emit(id, { kind: "log", source: "setup", line });
+		let initialPrompt = inputPrompt;
 		try {
 			const mirror = this.#repos.mirrorPath(repo.id);
 			say(`fetching ${repo.name}`);
@@ -529,6 +589,9 @@ export class SessionManager {
 			});
 			const environment = this.#environments.get(row.environmentId);
 			await this.#prepareHome(layout);
+			if (await this.#seedFromRepo(repo.id, layout)) {
+				say(`seeded workspace from prepared setup for ${repo.name}`);
+			}
 			const image = await this.#environments.ensureImage(row.environmentId, line =>
 				this.#emit(id, { kind: "log", source: "build", line }),
 			);
@@ -543,6 +606,9 @@ export class SessionManager {
 				for (const line of `${result.stdout}${result.stderr}`.split("\n").filter(Boolean).slice(-200)) say(line);
 				if (result.exitCode !== 0)
 					throw new HubError(502, `setup command failed (exit ${result.exitCode}): ${command}`);
+			}
+			if (row.kind === "setup") {
+				initialPrompt = this.#buildSetupPrompt(repo, environment, layout, inputPrompt);
 			}
 			// Recorded last: a base commit marks provisioning complete, so a failed setup can never be started.
 			this.#store.updateSession(id, { baseCommit });
@@ -571,6 +637,226 @@ export class SessionManager {
 		await fs.mkdir(path.join(layout.home, HUB_STATE_DIR, "sessions"), { recursive: true });
 		const seed = this.#config.agent.seedDir;
 		if (seed) await fs.cp(seed, path.join(layout.home, ".omp", "agent"), { recursive: true, errorOnExist: false });
+	}
+
+	#buildSetupPrompt(
+		repo: RepoRow,
+		environment: EnvironmentView,
+		layout: SessionLayout,
+		userInstructions: string | undefined,
+	): string {
+		const paths = this.#runtime.pathsFor({
+			work: layout.work,
+			home: layout.home,
+			readonlyPaths: [],
+		});
+		return prompt.render(repoSetupPrompt, {
+			repoName: repo.name,
+			workDir: paths.work,
+			homeDir: paths.home,
+			envConfigPath: path.posix.join(paths.home, HUB_STATE_DIR, SETUP_ENV_FILE),
+			baseImage: environment.image,
+			cacheVolumePrefix: repoEnvironmentId(repo),
+			userInstructions: userInstructions?.trim() || undefined,
+		});
+	}
+
+	async #seedFromRepo(repoId: string, layout: SessionLayout): Promise<boolean> {
+		const seedRoot = this.#repos.seedPath(repoId);
+		const stat = await fs.lstat(seedRoot).catch(error => {
+			if (isEnoent(error)) return null;
+			throw error;
+		});
+		if (!stat?.isDirectory()) return false;
+		await copySandboxEntry(path.join(seedRoot, "work"), layout.work, { overwrite: false });
+		await copySandboxEntry(path.join(seedRoot, "home"), layout.home, { overwrite: false });
+		return true;
+	}
+
+	async #applySetupUnlocked(id: string, options: { strict: boolean }): Promise<ApplySetupResult> {
+		const row = this.#row(id);
+		if (!row.baseCommit) throw new HubError(409, "session has no checkout yet");
+		const repo = this.#repos.get(row.repoId);
+		const layout = this.#layout(id);
+		const say = (line: string) => this.#emit(id, { kind: "log", source: "setup", line });
+		const baseEnvironment = this.#environments.has(row.environmentId)
+			? this.#environments.get(row.environmentId)
+			: this.#environments.get("default");
+		const existingRepoEnv =
+			repo.environmentId && this.#environments.has(repo.environmentId)
+				? this.#environments.get(repo.environmentId)
+				: null;
+		const targetEnvId = existingRepoEnv?.source === "api" ? existingRepoEnv.id : repoEnvironmentId(repo);
+
+		const rawConfig = await this.#readSetupEnvironment(layout, options.strict, say);
+		let savedEnv: EnvironmentView;
+		try {
+			const definition = this.#mergeSetupEnvironment(repo, baseEnvironment, rawConfig);
+			savedEnv = this.#environments.put(targetEnvId, definition);
+			await this.#environments.ensureImage(targetEnvId, line =>
+				this.#emit(id, { kind: "log", source: "build", line }),
+			);
+		} catch (error) {
+			if (options.strict || rawConfig === null) throw error;
+			const message = error instanceof Error ? error.message : String(error);
+			say(`environment definition invalid (${message}); keeping base environment settings`);
+			const fallback = this.#mergeSetupEnvironment(repo, baseEnvironment, null);
+			savedEnv = this.#environments.put(targetEnvId, fallback);
+		}
+
+		await this.#captureRepoSeed(row, layout);
+		const now = Date.now();
+		this.#store.updateRepo(repo.id, {
+			environmentId: savedEnv.id,
+			setupAt: now,
+			setupSessionId: id,
+		});
+		this.#store.updateSession(id, {
+			environmentId: savedEnv.id,
+			setupAppliedAt: now,
+		});
+		const updatedRow = this.#row(id);
+		say(`applied setup to ${repo.name} (environment ${savedEnv.id})`);
+		this.#emit(id, { kind: "status", status: updatedRow.status, error: updatedRow.error });
+		return {
+			session: this.get(id),
+			repo: this.#repos.get(repo.id),
+			environment: savedEnv,
+		};
+	}
+
+	async #readSetupEnvironment(
+		layout: SessionLayout,
+		strict: boolean,
+		say: (line: string) => void,
+	): Promise<Record<string, unknown> | null> {
+		const homeFile = path.join(layout.home, HUB_STATE_DIR, SETUP_ENV_FILE);
+		const workFile = path.join(layout.work, WORK_SETUP_ENV_FILE);
+		for (const [candidate, removeAfter] of [
+			[homeFile, false],
+			[workFile, true],
+		] as const) {
+			const stat = await fs.lstat(candidate).catch(error => {
+				if (isEnoent(error)) return null;
+				throw error;
+			});
+			if (!stat?.isFile()) continue;
+			const text = await Bun.file(candidate).text();
+			if (removeAfter) await fs.rm(candidate, { force: true });
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(text);
+			} catch (error) {
+				const message = `environment.json is not valid JSON: ${error instanceof Error ? error.message : String(error)}`;
+				if (strict) throw new HubError(422, message);
+				say(message);
+				return null;
+			}
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+				const message = "environment.json must be a JSON object";
+				if (strict) throw new HubError(422, message);
+				say(message);
+				return null;
+			}
+			return parsed as Record<string, unknown>;
+		}
+		return null;
+	}
+
+	#mergeSetupEnvironment(
+		repo: RepoRow,
+		baseEnvironment: EnvironmentView,
+		rawConfig: Record<string, unknown> | null,
+	): Record<string, unknown> {
+		const baseDef = baseEnvironment.definition;
+		const allowedNetworks = this.#config.runtime.allowedNetworks;
+		const defaultNetwork = allowedNetworks.includes(baseDef.network)
+			? baseDef.network
+			: (allowedNetworks[0] ?? "bridge");
+		const baseMounts = baseDef.mounts.filter(mount => "volume" in mount);
+		const baseSecrets = baseDef.secrets.filter(name => this.#config.secrets.allow.includes(name));
+		const merged: Record<string, unknown> = {
+			description: baseDef.description ?? `Prepared environment for ${repo.name}`,
+			network: defaultNetwork,
+			...(baseDef.resources ? { resources: baseDef.resources } : {}),
+			env: baseDef.env,
+			secrets: baseSecrets,
+			mounts: baseMounts,
+			setup: baseDef.setup,
+			settings: baseDef.settings,
+			...(baseDef.agentCommand ? { agentCommand: baseDef.agentCommand } : {}),
+		};
+		if (baseDef.dockerfile !== undefined) merged.dockerfile = baseDef.dockerfile;
+		else merged.image = baseDef.image ?? baseEnvironment.image;
+
+		if (!rawConfig) return merged;
+
+		for (const [key, value] of Object.entries(rawConfig)) {
+			if (value === undefined) continue;
+			if (key === "dockerfile") {
+				if (typeof value === "string" && value.trim().length > 0) {
+					merged.dockerfile = value;
+					delete merged.image;
+				} else if (typeof value !== "string") {
+					merged.dockerfile = value;
+				}
+			} else if (key === "image") {
+				if (typeof value === "string" && value.trim().length > 0) {
+					merged.image = value.trim();
+					delete merged.dockerfile;
+				} else if (typeof value !== "string") {
+					merged.image = value;
+				}
+			} else {
+				merged[key] = value;
+			}
+		}
+		return merged;
+	}
+
+	async #captureRepoSeed(row: SessionRow, layout: SessionLayout): Promise<void> {
+		const { spec, paths } = await this.#taskSpec(row);
+		const listResult = await this.#runtime.run(
+			spec,
+			["sh", "-c", 'cd "$1" && git ls-files -z --others --directory', "sh", paths.work],
+			{ timeoutMs: TASK_TIMEOUT_MS },
+		);
+		if (listResult.exitCode !== 0) {
+			throw new HubError(502, `listing setup artifacts failed: ${listResult.stderr.trim().slice(0, 2000)}`);
+		}
+		const relPaths = listResult.stdout
+			.split("\0")
+			.map(entry => entry.replace(/\/+$/, ""))
+			.filter(entry => entry.length > 0 && entry !== WORK_SETUP_ENV_FILE && isSafeRelativePath(entry));
+
+		const seedRoot = this.#repos.seedPath(row.repoId);
+		const staging = `${seedRoot}.tmp-${crypto.randomUUID().slice(0, 8)}`;
+		const stagingWork = path.join(staging, "work");
+		const stagingHome = path.join(staging, "home");
+		await fs.mkdir(stagingWork, { recursive: true, mode: 0o755 });
+		await fs.mkdir(stagingHome, { recursive: true, mode: 0o755 });
+		try {
+			for (const rel of relPaths) {
+				if (!(await realDirectoriesAlong(layout.work, path.dirname(rel)))) continue;
+				await copySandboxEntry(path.join(layout.work, rel), path.join(stagingWork, rel), { overwrite: true });
+			}
+			const homeEntries = await fs.readdir(layout.home).catch(error => {
+				if (isEnoent(error)) return [] as string[];
+				throw error;
+			});
+			for (const name of homeEntries) {
+				if (HOME_SEED_EXCLUDES.has(name)) continue;
+				await copySandboxEntry(path.join(layout.home, name), path.join(stagingHome, name), { overwrite: true });
+			}
+			await this.#repos.locks.run(row.repoId, async () => {
+				await fs.rm(seedRoot, { recursive: true, force: true });
+				await fs.mkdir(path.dirname(seedRoot), { recursive: true, mode: 0o755 });
+				await fs.rename(staging, seedRoot);
+			});
+		} catch (error) {
+			await fs.rm(staging, { recursive: true, force: true });
+			throw error;
+		}
 	}
 
 	async #ensureLive(id: string): Promise<LiveSession> {
@@ -651,6 +937,7 @@ export class SessionManager {
 			pending: new Map(),
 			busy: false,
 			worked: false,
+			lastPromptFailed: false,
 			stopping: false,
 			lastActivityWrite: 0,
 			disposers: [],
@@ -703,6 +990,7 @@ export class SessionManager {
 				if (event.type === "agent_start") {
 					live.busy = true;
 					live.worked = true;
+					live.lastPromptFailed = false;
 					this.#clearIdle(live);
 					this.#refreshStatus(id, live);
 				} else if (event.type === "agent_end") {
@@ -732,6 +1020,7 @@ export class SessionManager {
 			client.onPromptResult(result => {
 				this.#emit(id, { kind: "prompt_result", result });
 				if (result.status === "error") {
+					live.lastPromptFailed = true;
 					void this.#notify(id, {
 						title: "Agent error",
 						message: result.error?.message ?? "the prompt failed",
@@ -747,12 +1036,31 @@ export class SessionManager {
 				this.#armIdle(id, live);
 				if (live.worked) {
 					live.worked = false;
-					void this.#notifyFinished(id, live);
+					const failed = live.lastPromptFailed;
+					live.lastPromptFailed = false;
+					void this.#onTurnFinished(id, live, failed);
 				}
 			}),
 			client.onSubagentLifecycle(payload => this.#emit(id, { kind: "subagent_lifecycle", payload })),
 			client.onSubagentProgress(payload => this.#emit(id, { kind: "subagent_progress", payload })),
 		);
+	}
+
+	async #onTurnFinished(id: string, live: LiveSession, promptFailed: boolean): Promise<void> {
+		const row = this.#store.session(id);
+		if (row?.kind === "setup" && !promptFailed && live.pending.size === 0) {
+			try {
+				await this.#locks.run(id, async () => {
+					if (!this.#store.session(id)) return;
+					await this.#applySetupUnlocked(id, { strict: false });
+				});
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				logger.warn("hub: applying repository setup failed", { session: id, error: message });
+				this.#emit(id, { kind: "log", source: "setup", line: `applying setup failed: ${message}` });
+			}
+		}
+		await this.#notifyFinished(id, live);
 	}
 
 	async #readModel(live: LiveSession): Promise<void> {
@@ -1070,6 +1378,87 @@ export class SessionManager {
 			}
 		}
 		return messages;
+	}
+}
+
+function isSafeRelativePath(rel: string): boolean {
+	if (!rel || path.isAbsolute(rel) || rel.includes("\0")) return false;
+	const parts = rel.split(/[\\/]+/);
+	return parts.every(part => part.length > 0 && part !== "." && part !== ".." && part !== ".git");
+}
+
+async function realDirectoriesAlong(root: string, relDir: string): Promise<boolean> {
+	if (!relDir || relDir === ".") return true;
+	let current = root;
+	for (const part of relDir.split(/[\\/]+/).filter(Boolean)) {
+		current = path.join(current, part);
+		const stat = await fs.lstat(current).catch(() => null);
+		if (!stat?.isDirectory()) return false;
+	}
+	return true;
+}
+
+/**
+ * Copy a file, symlink, or directory tree without dereferencing symlinks on the
+ * host. When `overwrite` is false, existing entries in `dst` (such as tracked
+ * checkout files) are left untouched.
+ */
+async function copySandboxEntry(src: string, dst: string, options: { overwrite: boolean }): Promise<void> {
+	const stat = await fs.lstat(src).catch(error => {
+		if (isEnoent(error)) return null;
+		throw error;
+	});
+	if (!stat) return;
+	if (stat.isDirectory()) {
+		const existing = await fs.lstat(dst).catch(error => {
+			if (isEnoent(error)) return null;
+			throw error;
+		});
+		if (existing) {
+			if (!existing.isDirectory()) {
+				if (!options.overwrite) return;
+				await fs.rm(dst, { recursive: true, force: true });
+				await fs.mkdir(dst, { recursive: true, mode: 0o755 });
+			}
+		} else {
+			await fs.mkdir(dst, { recursive: true, mode: 0o755 });
+		}
+		const entries = await fs.readdir(src).catch(error => {
+			if (isEnoent(error)) return [] as string[];
+			throw error;
+		});
+		for (const name of entries) {
+			if (name === ".git") continue;
+			await copySandboxEntry(path.join(src, name), path.join(dst, name), options);
+		}
+		return;
+	}
+	if (stat.isSymbolicLink()) {
+		const existing = await fs.lstat(dst).catch(error => {
+			if (isEnoent(error)) return null;
+			throw error;
+		});
+		if (existing) {
+			if (!options.overwrite) return;
+			await fs.rm(dst, { recursive: true, force: true });
+		}
+		await fs.mkdir(path.dirname(dst), { recursive: true, mode: 0o755 });
+		const target = await fs.readlink(src);
+		await fs.symlink(target, dst);
+		return;
+	}
+	if (stat.isFile()) {
+		const existing = await fs.lstat(dst).catch(error => {
+			if (isEnoent(error)) return null;
+			throw error;
+		});
+		if (existing) {
+			if (!options.overwrite) return;
+			await fs.rm(dst, { recursive: true, force: true });
+		}
+		await fs.mkdir(path.dirname(dst), { recursive: true, mode: 0o755 });
+		await fs.copyFile(src, dst);
+		await fs.chmod(dst, (stat.mode & 0o777) | 0o600);
 	}
 }
 

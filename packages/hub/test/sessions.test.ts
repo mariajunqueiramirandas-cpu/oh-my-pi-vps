@@ -266,3 +266,94 @@ describe("session changes", () => {
 		await close();
 	});
 });
+
+describe("repository setup runs", () => {
+	test("a setup session automatically saves a repo environment and warm seed that future sessions inherit", async () => {
+		await using temp = await TempDir.create("@omp-hub-sessions-");
+		const { sessions, repos, repo, runtime, notifier, config, close } = await harness(temp);
+		runtime.configure = agent => {
+			agent.holdPrompts = true;
+		};
+
+		const setupView = sessions.createSetup(repo.id, { prompt: "Use bun for checks" });
+		expect(setupView.kind).toBe("setup");
+		expect(setupView.branch).toStartWith("omp/setup-");
+		await sessions.settled(setupView.id);
+
+		const promptFrame = await runtime.last.waitFor(frame => frame.type === "prompt");
+		expect(String(promptFrame.message)).toContain(repo.name);
+		expect(String(promptFrame.message)).toContain("environment.json");
+		expect(String(promptFrame.message)).toContain("Use bun for checks");
+
+		// Simulate the setup agent installing node_modules (with a bin symlink), warming $HOME cache,
+		// dirtying a tracked file, and writing ~/.omp-hub/environment.json.
+		const setupWork = path.join(config.dataDir, "sessions", setupView.id, "work");
+		const setupHome = path.join(config.dataDir, "sessions", setupView.id, "home");
+		await Bun.write(
+			path.join(setupWork, " node_modules", "typescript", "bin", "tsc").replace(" node_modules", "node_modules"),
+			"#!/bin/sh\n",
+		);
+		await $`mkdir -p ${path.join(setupWork, "node_modules", ".bin")}`.quiet();
+		await $`ln -s ../typescript/bin/tsc ${path.join(setupWork, "node_modules", ".bin", "tsc")}`.quiet();
+		await Bun.write(path.join(setupHome, ".bun", "install", "cache", "cached.txt"), "warm-cache\n");
+		await Bun.write(path.join(setupWork, "README.md"), "# dirty tracked edit during setup\n");
+		await Bun.write(
+			path.join(setupHome, ".omp-hub", "environment.json"),
+			JSON.stringify({
+				description: "Bun workspace environment",
+				setup: ["printf 'setup-hook-ran\\n' > .setup-hook"],
+				env: { CI: "true" },
+			}),
+		);
+
+		runtime.last.finishTurn("Environment is ready");
+		await notifier.waitFor(n => n.title.startsWith("Finished"));
+
+		const updatedRepo = repos.get(repo.id);
+		expect(updatedRepo.environmentId).toStartWith("repo-");
+		expect(updatedRepo.setupAt).toBeNumber();
+		expect(updatedRepo.setupSessionId).toBe(setupView.id);
+		expect(sessions.get(setupView.id).setupAppliedAt).toBeNumber();
+
+		// Start a regular work session on the same repository without specifying an environment.
+		runtime.configure = undefined;
+		const workSession = sessions.create({ repoId: repo.id, title: "Feature work" });
+		expect(workSession.kind).toBe("work");
+		expect(workSession.environmentId).toBe(updatedRepo.environmentId!);
+		await sessions.settled(workSession.id);
+
+		const nextWork = path.join(config.dataDir, "sessions", workSession.id, "work");
+		const nextHome = path.join(config.dataDir, "sessions", workSession.id, "home");
+		expect(await Bun.file(path.join(nextWork, "node_modules", "typescript", "bin", "tsc")).text()).toBe(
+			"#!/bin/sh\n",
+		);
+		expect(await Bun.file(path.join(nextWork, "node_modules", ".bin", "tsc")).text()).toBe("#!/bin/sh\n");
+		expect(await Bun.file(path.join(nextHome, ".bun", "install", "cache", "cached.txt")).text()).toBe("warm-cache\n");
+		expect(await Bun.file(path.join(nextWork, ".setup-hook")).text()).toBe("setup-hook-ran\n");
+		// Tracked files come from the fresh git checkout, never from the setup session's dirty edits.
+		expect(await Bun.file(path.join(nextWork, "README.md")).text()).toBe("# demo\n");
+		await close();
+	});
+
+	test("explicit applySetup updates the seed and rejects invalid environment.json with 422", async () => {
+		await using temp = await TempDir.create("@omp-hub-sessions-");
+		const { sessions, createSession, config, close } = await harness(temp);
+		const id = await createSession({ title: "Manual setup" });
+		const work = path.join(config.dataDir, "sessions", id, "work");
+		const home = path.join(config.dataDir, "sessions", id, "home");
+
+		await Bun.write(path.join(home, ".omp-hub", "environment.json"), "{invalid json");
+		await expect(sessions.applySetup(id)).rejects.toMatchObject({ status: 422 });
+
+		await Bun.write(
+			path.join(home, ".omp-hub", "environment.json"),
+			JSON.stringify({ description: "Valid setup", env: { READY: "1" } }),
+		);
+		await Bun.write(path.join(work, ".venv", "pyvenv.cfg"), "home = /usr/bin\n");
+		const applied = await sessions.applySetup(id);
+		expect(applied.environment.definition).toMatchObject({ description: "Valid setup" });
+		expect(applied.repo.environmentId).toBe(applied.environment.id);
+		expect(applied.session.setupAppliedAt).toBeNumber();
+		await close();
+	});
+});

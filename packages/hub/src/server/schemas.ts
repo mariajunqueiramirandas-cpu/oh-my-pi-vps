@@ -5,10 +5,19 @@ export const AddRepoBody = type({ url: "string", "name?": "string", "+": "reject
 
 export const CreateSessionBody = type({
 	repoId: "string",
+	"kind?": "'work' | 'setup'",
 	"environmentId?": "string",
 	"baseRef?": "string",
 	"branch?": "string",
 	"title?": "string",
+	"model?": "string",
+	"prompt?": "string",
+	"+": "reject",
+});
+
+export const SetupRepoBody = type({
+	"environmentId?": "string",
+	"baseRef?": "string",
 	"model?": "string",
 	"prompt?": "string",
 	"+": "reject",

@@ -66,6 +66,7 @@ export function SessionPage(props: { id: string }) {
 	const [connected, setConnected] = useState(true);
 	const [loadError, setLoadError] = useState<string | null>(null);
 	const [menu, setMenu] = useState(false);
+	const [applyingSetup, setApplyingSetup] = useState(false);
 	const [toast, showToast] = useToast();
 	const stick = useRef(true);
 
@@ -75,54 +76,67 @@ export function SessionPage(props: { id: string }) {
 		setStreaming(null);
 	}, [id]);
 
-	const apply = useCallback((event: HubEvent) => {
-		switch (event.kind) {
-			case "status":
-				setSession(current =>
-					current ? { ...current, status: event.status, error: event.error ?? current.error } : current,
-				);
-				if (event.status === "stopped" || event.status === "failed") setRunning(new Set());
-				break;
-			case "agent": {
-				const agent = event.event;
-				const message = messageOf(agent);
-				const toolCallId = toolCallIdOf(agent);
-				if (message && (agent.type === "message_start" || agent.type === "message_update")) {
-					if (isAssistant(message)) setStreaming(message);
-					else if (agent.type === "message_start") setMessages(current => upsert(current, message));
-				} else if (message && agent.type === "message_end") {
-					setMessages(current => upsert(current, message));
-					if (isAssistant(message)) setStreaming(null);
-				} else if (toolCallId && agent.type === "tool_execution_start") {
-					setRunning(current => new Set(current).add(toolCallId));
-				} else if (toolCallId && agent.type === "tool_execution_end") {
-					setRunning(current => {
-						const next = new Set(current);
-						next.delete(toolCallId);
-						return next;
-					});
-				} else if (agent.type === "agent_end") {
-					setStreaming(null);
-					setRunning(new Set());
+	const reloadSession = useCallback(async () => {
+		const view = await api.sessions.get(id).catch(() => null);
+		if (view) setSession(view);
+	}, [id]);
+
+	const apply = useCallback(
+		(event: HubEvent) => {
+			switch (event.kind) {
+				case "status":
+					setSession(current =>
+						current ? { ...current, status: event.status, error: event.error ?? current.error } : current,
+					);
+					if (event.status === "stopped" || event.status === "failed") setRunning(new Set());
+					if (event.status === "idle") void reloadSession();
+					break;
+				case "agent": {
+					const agent = event.event;
+					const message = messageOf(agent);
+					const toolCallId = toolCallIdOf(agent);
+					if (message && (agent.type === "message_start" || agent.type === "message_update")) {
+						if (isAssistant(message)) setStreaming(message);
+						else if (agent.type === "message_start") setMessages(current => upsert(current, message));
+					} else if (message && agent.type === "message_end") {
+						setMessages(current => upsert(current, message));
+						if (isAssistant(message)) setStreaming(null);
+					} else if (toolCallId && agent.type === "tool_execution_start") {
+						setRunning(current => new Set(current).add(toolCallId));
+					} else if (toolCallId && agent.type === "tool_execution_end") {
+						setRunning(current => {
+							const next = new Set(current);
+							next.delete(toolCallId);
+							return next;
+						});
+					} else if (agent.type === "agent_end") {
+						setStreaming(null);
+						setRunning(new Set());
+					}
+					break;
 				}
-				break;
+				case "ui_request":
+					if (DIALOG_METHODS.has(event.request.method)) {
+						setPending(current => [...current.filter(request => request.id !== event.request.id), event.request]);
+					}
+					break;
+				case "ui_resolved":
+					setPending(current => current.filter(request => request.id !== event.id));
+					break;
+				case "prompt_result":
+					if (event.result.status === "error") setNotice(event.result.error?.message ?? "The agent hit an error.");
+					break;
+				case "settled":
+					void reloadSession();
+					break;
+				case "log":
+					setLogs(current => [...current, event.line].slice(-MAX_LOG_LINES));
+					if (event.source === "setup" && event.line.startsWith("applied setup to ")) void reloadSession();
+					break;
 			}
-			case "ui_request":
-				if (DIALOG_METHODS.has(event.request.method)) {
-					setPending(current => [...current.filter(request => request.id !== event.request.id), event.request]);
-				}
-				break;
-			case "ui_resolved":
-				setPending(current => current.filter(request => request.id !== event.id));
-				break;
-			case "prompt_result":
-				if (event.result.status === "error") setNotice(event.result.error?.message ?? "The agent hit an error.");
-				break;
-			case "log":
-				setLogs(current => [...current, event.line].slice(-MAX_LOG_LINES));
-				break;
-		}
-	}, []);
+		},
+		[reloadSession],
+	);
 
 	useEffect(() => {
 		let stop = () => {};
@@ -175,6 +189,20 @@ export function SessionPage(props: { id: string }) {
 		}
 	};
 
+	const applySetup = async () => {
+		setApplyingSetup(true);
+		setNotice(null);
+		try {
+			const result = await api.sessions.applySetup(id);
+			setSession(result.session);
+			showToast(`Saved setup for ${result.repo.name} (${result.environment.id})`);
+		} catch (cause) {
+			setNotice(errorText(cause));
+		} finally {
+			setApplyingSetup(false);
+		}
+	};
+
 	if (loadError) {
 		return (
 			<>
@@ -207,12 +235,48 @@ export function SessionPage(props: { id: string }) {
 					<div className={`session-meta s-${session.status}`}>
 						<span className="state-word">{connected ? statusWord(session.status) : "Reconnecting…"}</span>
 						<span>{session.repoName}</span>
+						{session.kind === "setup" && <span>Setup</span>}
 						<span className="mono">{session.branch}</span>
 					</div>
 				}
 			/>
 			<main className="transcript">
 				{session.error && <div className="notice error">{session.error}</div>}
+				{session.kind === "setup" && (
+					<div className="notice">
+						{session.setupAppliedAt ? (
+							<>
+								Environment <code>{session.environmentId}</code> and warm workspace seed are saved for{" "}
+								<strong>{session.repoName}</strong>. Future sessions on this repository will use them
+								automatically.
+							</>
+						) : (
+							<>
+								Preparing environment and warm workspace seed for <strong>{session.repoName}</strong>. They are
+								saved automatically as soon as the agent finishes verification.
+							</>
+						)}
+						{session.baseCommit && (
+							<div className="row-actions">
+								<button
+									type="button"
+									className="btn"
+									disabled={applyingSetup || session.status === "provisioning"}
+									onClick={() => void applySetup()}
+								>
+									{applyingSetup
+										? "Saving setup…"
+										: session.setupAppliedAt
+											? "Re-apply setup"
+											: "Apply setup now"}
+								</button>
+								<a className="btn" href="#/settings/environments">
+									Edit environments
+								</a>
+							</div>
+						)}
+					</div>
+				)}
 				{logs.length > 0 && (session.status === "provisioning" || messages.length === 0) && (
 					<div className="log">{logs.join("\n")}</div>
 				)}
@@ -252,6 +316,7 @@ export function SessionPage(props: { id: string }) {
 				<SessionActions
 					session={session}
 					onClose={() => setMenu(false)}
+					onSessionUpdated={setSession}
 					onDone={message => {
 						setMenu(false);
 						showToast(message);
@@ -357,7 +422,12 @@ function Composer(props: {
 
 type Panel = "menu" | "diff" | "publish" | "pull" | "shell" | "delete";
 
-function SessionActions(props: { session: SessionView; onClose(): void; onDone(message: string): void }) {
+function SessionActions(props: {
+	session: SessionView;
+	onClose(): void;
+	onSessionUpdated(session: SessionView): void;
+	onDone(message: string): void;
+}) {
 	const { session } = props;
 	const [panel, setPanel] = useState<Panel>("menu");
 	const [error, setError] = useState<string | null>(null);
@@ -465,6 +535,31 @@ function SessionActions(props: { session: SessionView; onClose(): void; onDone(m
 				) : null}
 			</p>
 			<ul className="list">
+				{session.baseCommit && (
+					<li>
+						<button
+							type="button"
+							className="item"
+							disabled={busy}
+							onClick={() =>
+								run(async () => {
+									const result = await api.sessions.applySetup(session.id);
+									props.onSessionUpdated(result.session);
+									return `Saved setup for ${result.repo.name} (${result.environment.id})`;
+								})
+							}
+						>
+							<span className="main">
+								<span className="title">
+									{session.setupAppliedAt ? "Re-apply setup to repository" : "Save setup for repository"}
+								</span>
+								<span className="sub">
+									Snapshot warm workspace, caches and environment for future sessions on {session.repoName}
+								</span>
+							</span>
+						</button>
+					</li>
+				)}
 				<li>
 					<button type="button" className="item" onClick={() => setPanel("diff")}>
 						<span className="main">
