@@ -627,13 +627,133 @@ pre,
 }
 
 .prose {
-	overflow-wrap: anywhere;
+	overflow-wrap: break-word;
 	line-height: 1.55;
+}
+
+.prose > :first-child {
+	margin-top: 0;
+}
+
+.prose > :last-child {
+	margin-bottom: 0;
 }
 
 .prose p {
 	margin: 0 0 10px;
 	white-space: pre-wrap;
+}
+
+.prose h1,
+.prose h2,
+.prose h3,
+.prose h4,
+.prose h5,
+.prose h6 {
+	margin: 16px 0 6px;
+	font-weight: 700;
+	line-height: 1.3;
+	letter-spacing: -0.01em;
+}
+
+.prose h1 {
+	font-size: var(--step-1);
+}
+
+.prose h2 {
+	font-size: 1.0625rem;
+}
+
+.prose h3,
+.prose h4,
+.prose h5,
+.prose h6 {
+	font-size: var(--step-0);
+}
+
+.prose ul,
+.prose ol {
+	margin: 6px 0 12px;
+	padding-left: 22px;
+}
+
+.prose p + ul,
+.prose p + ol {
+	margin-top: -4px;
+}
+
+.prose li {
+	margin: 4px 0;
+	white-space: pre-wrap;
+}
+
+.prose li > ul,
+.prose li > ol {
+	margin: 4px 0;
+	white-space: normal;
+}
+
+.prose li > p {
+	margin: 4px 0;
+}
+
+.prose li.task-item {
+	list-style: none;
+	margin-left: -18px;
+}
+
+.prose li.task-item input[type="checkbox"] {
+	margin: 0 6px 0 0;
+	accent-color: var(--action);
+	vertical-align: middle;
+}
+
+.prose strong {
+	font-weight: 650;
+}
+
+.prose a {
+	color: var(--action);
+	text-decoration: underline;
+	text-underline-offset: 2px;
+}
+
+.prose blockquote {
+	margin: 8px 0;
+	padding: 2px 0 2px 12px;
+	border-left: 3px solid var(--line);
+	color: var(--muted);
+}
+
+.prose hr {
+	margin: 14px 0;
+	border: 0;
+	border-top: 1px solid var(--line);
+}
+
+.prose .table-wrap {
+	margin: 10px 0;
+	overflow-x: auto;
+}
+
+.prose table {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: var(--step--1);
+}
+
+.prose th,
+.prose td {
+	padding: 6px 10px;
+	border: 1px solid var(--line);
+	text-align: left;
+	vertical-align: top;
+	overflow-wrap: anywhere;
+}
+
+.prose th {
+	background: var(--sunken);
+	font-weight: 650;
 }
 
 .prose pre,
@@ -649,14 +769,19 @@ pre,
 }
 
 .prose code {
-	padding: 1px 5px;
-	border-radius: 4px;
-	background: var(--sunken);
+	padding: 1px 4px;
+	border: 1px solid var(--line);
+	border-radius: 5px;
+	background: var(--surface);
+	font-size: 0.85em;
 }
 
 .prose pre code {
 	padding: 0;
+	border: 0;
+	border-radius: 0;
 	background: transparent;
+	font-size: inherit;
 }
 
 .thinking {
@@ -676,8 +801,29 @@ pre,
 	display: none;
 }
 
-.thinking p {
-	white-space: pre-wrap;
+.thinking summary {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	font-weight: 500;
+	color: var(--faint);
+	user-select: none;
+}
+
+.thinking summary::before {
+	content: "▸";
+	display: inline-block;
+	transition: transform 150ms ease;
+}
+
+.thinking[open] > summary::before {
+	transform: rotate(90deg);
+}
+
+.thinking-body {
+	margin-top: 6px;
+	padding-left: 12px;
+	border-left: 2px solid var(--line);
 }
 
 .tool {

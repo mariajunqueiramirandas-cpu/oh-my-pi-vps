@@ -3,8 +3,10 @@
  * each tool call is one line that expands to its arguments and result.
  * Everything is rendered as text nodes: agent output never becomes markup.
  */
+import type { Token, Tokens } from "@oh-my-pi/pi-utils/marked";
+import { Lexer } from "@oh-my-pi/pi-utils/marked";
+import { Fragment, type ReactNode, useMemo } from "react";
 import type { WireMessage } from "../contract";
-import { Fragment, type ReactNode } from "react";
 
 type Rec = Record<string, unknown>;
 
@@ -59,48 +61,247 @@ function gist(args: unknown): string {
 	return json && json !== "{}" ? json : "";
 }
 
-function Inline(props: { text: string }) {
-	// `code` spans only; everything else stays literal text.
-	const parts = props.text.split(/(`[^`\n]+`)/);
+const MARKDOWN_OPTIONS = { gfm: true, breaks: true } as const;
+
+function safeHref(href: string): string | null {
+	const trimmed = href.trim();
+	try {
+		const url = new URL(trimmed);
+		if (url.protocol === "https:" || url.protocol === "http:" || url.protocol === "mailto:") {
+			return trimmed;
+		}
+	} catch {}
+	return null;
+}
+
+function cleanHtmlText(raw: string): string {
+	return raw.replace(/<\/?(?:advisory|span|text)\b(?:\s[^>]*)?\s*\/?>/gi, "");
+}
+
+function renderInline(tokens: readonly Token[]): ReactNode[] {
+	const out: ReactNode[] = [];
+	for (let index = 0; index < tokens.length; index++) {
+		const token = tokens[index];
+		if (!token) continue;
+		switch (token.type) {
+			case "escape":
+				out.push(token.text);
+				break;
+			case "text":
+				if ("tokens" in token && Array.isArray(token.tokens) && token.tokens.length > 0) {
+					out.push(<Fragment key={index}>{renderInline(token.tokens)}</Fragment>);
+				} else {
+					out.push(token.text);
+				}
+				break;
+			case "codespan":
+				out.push(<code key={index}>{token.text}</code>);
+				break;
+			case "strong":
+				out.push(<strong key={index}>{renderInline(token.tokens)}</strong>);
+				break;
+			case "em":
+				out.push(<em key={index}>{renderInline(token.tokens)}</em>);
+				break;
+			case "del":
+				out.push(<del key={index}>{renderInline(token.tokens)}</del>);
+				break;
+			case "br":
+				out.push(<br key={index} />);
+				break;
+			case "link": {
+				const url = safeHref(token.href);
+				const children = renderInline(token.tokens);
+				if (url) {
+					out.push(
+						<a key={index} href={url} title={token.title ?? undefined} target="_blank" rel="noopener noreferrer">
+							{children}
+						</a>,
+					);
+				} else {
+					out.push(<Fragment key={index}>{children}</Fragment>);
+				}
+				break;
+			}
+			case "image": {
+				const url = safeHref(token.href);
+				const label = token.text || url || "[image]";
+				if (url) {
+					out.push(
+						<a key={index} href={url} title={token.title ?? undefined} target="_blank" rel="noopener noreferrer">
+							{label}
+						</a>,
+					);
+				} else {
+					out.push(label);
+				}
+				break;
+			}
+			case "checkbox":
+				out.push(<input key={index} type="checkbox" checked={token.checked} disabled />);
+				out.push(" ");
+				break;
+			case "html": {
+				const cleaned = cleanHtmlText(token.text);
+				if (cleaned) out.push(cleaned);
+				break;
+			}
+			default:
+				if ("tokens" in token && Array.isArray(token.tokens)) {
+					out.push(<Fragment key={index}>{renderInline(token.tokens)}</Fragment>);
+				} else if ("text" in token && typeof token.text === "string") {
+					out.push(token.text);
+				}
+				break;
+		}
+	}
+	return out;
+}
+
+function renderHeading(token: Tokens.Heading, key: number): ReactNode {
+	const children = renderInline(token.tokens);
+	switch (token.depth) {
+		case 1:
+			return <h1 key={key}>{children}</h1>;
+		case 2:
+			return <h2 key={key}>{children}</h2>;
+		case 3:
+			return <h3 key={key}>{children}</h3>;
+		case 4:
+			return <h4 key={key}>{children}</h4>;
+		case 5:
+			return <h5 key={key}>{children}</h5>;
+		default:
+			return <h6 key={key}>{children}</h6>;
+	}
+}
+
+function renderListItem(item: Tokens.ListItem, key: number): ReactNode {
+	const first = item.tokens[0];
+	const second = item.tokens[1];
+	if (first?.type === "checkbox" && second?.type === "paragraph") {
+		return (
+			<li key={key} className="task-item">
+				<p>
+					<input type="checkbox" checked={first.checked} disabled /> {renderInline(second.tokens)}
+				</p>
+				{renderBlocks(item.tokens.slice(2))}
+			</li>
+		);
+	}
 	return (
-		<>
-			{parts.map((part, index) =>
-				part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
-					<code key={index}>{part.slice(1, -1)}</code>
-				) : (
-					<Fragment key={index}>{part}</Fragment>
-				),
-			)}
-		</>
+		<li key={key} className={item.task ? "task-item" : undefined}>
+			{renderBlocks(item.tokens)}
+		</li>
 	);
 }
 
-export function Prose(props: { text: string }) {
-	const segments = props.text.split("```");
-	return (
-		<div className="prose">
-			{segments.map((segment, index) => {
-				if (index % 2 === 1) {
-					const newline = segment.indexOf("\n");
-					const code = newline >= 0 ? segment.slice(newline + 1) : segment;
-					return (
-						<pre key={index}>
-							<code>{code.replace(/\n$/, "")}</code>
-						</pre>
+function renderBlocks(tokens: readonly Token[]): ReactNode[] {
+	const out: ReactNode[] = [];
+	for (let index = 0; index < tokens.length; index++) {
+		const token = tokens[index];
+		if (!token) continue;
+		switch (token.type) {
+			case "space":
+			case "def":
+				break;
+			case "hr":
+				out.push(<hr key={index} />);
+				break;
+			case "heading":
+				out.push(renderHeading(token as Tokens.Heading, index));
+				break;
+			case "code": {
+				const lang = (token.lang ?? "").match(/^\S*/)?.[0] ?? "";
+				out.push(
+					<pre key={index}>
+						<code className={lang ? `language-${lang}` : undefined}>{token.text.replace(/\n$/, "")}</code>
+					</pre>,
+				);
+				break;
+			}
+			case "blockquote":
+				out.push(<blockquote key={index}>{renderBlocks(token.tokens)}</blockquote>);
+				break;
+			case "list": {
+				const list = token as Tokens.List;
+				const items = list.items.map((item, itemIndex) => renderListItem(item, itemIndex));
+				if (list.ordered) {
+					const start = typeof list.start === "number" && list.start !== 1 ? list.start : undefined;
+					out.push(
+						<ol key={index} start={start}>
+							{items}
+						</ol>,
 					);
+				} else {
+					out.push(<ul key={index}>{items}</ul>);
 				}
-				return segment
-					.split(/\n{2,}/)
-					.map(paragraph => paragraph.trim())
-					.filter(Boolean)
-					.map((paragraph, inner) => (
-						<p key={`${index}-${inner}`}>
-							<Inline text={paragraph} />
-						</p>
-					));
-			})}
-		</div>
-	);
+				break;
+			}
+			case "paragraph":
+				out.push(<p key={index}>{renderInline(token.tokens)}</p>);
+				break;
+			case "table": {
+				const table = token as Tokens.Table;
+				out.push(
+					<div key={index} className="table-wrap">
+						<table>
+							<thead>
+								<tr>
+									{table.header.map((cell, col) => (
+										<th key={col} style={cell.align ? { textAlign: cell.align } : undefined}>
+											{renderInline(cell.tokens)}
+										</th>
+									))}
+								</tr>
+							</thead>
+							{table.rows.length > 0 && (
+								<tbody>
+									{table.rows.map((row, rowIndex) => (
+										<tr key={rowIndex}>
+											{row.map((cell, col) => (
+												<td key={col} style={cell.align ? { textAlign: cell.align } : undefined}>
+													{renderInline(cell.tokens)}
+												</td>
+											))}
+										</tr>
+									))}
+								</tbody>
+							)}
+						</table>
+					</div>,
+				);
+				break;
+			}
+			case "checkbox":
+				out.push(<input key={index} type="checkbox" checked={token.checked} disabled />);
+				out.push(" ");
+				break;
+			case "html": {
+				const cleaned = cleanHtmlText(token.text).trim();
+				if (cleaned) {
+					out.push(token.pre ? <pre key={index}>{cleaned}</pre> : <p key={index}>{cleaned}</p>);
+				}
+				break;
+			}
+			case "text":
+				if ("tokens" in token && Array.isArray(token.tokens) && token.tokens.length > 0) {
+					out.push(<Fragment key={index}>{renderInline(token.tokens)}</Fragment>);
+				} else {
+					out.push(token.text);
+				}
+				break;
+			default:
+				out.push(<Fragment key={index}>{renderInline([token])}</Fragment>);
+				break;
+		}
+	}
+	return out;
+}
+
+export function Prose(props: { text: string }) {
+	const nodes = useMemo(() => renderBlocks(Lexer.lex(props.text, MARKDOWN_OPTIONS)), [props.text]);
+	return <div className="prose">{nodes}</div>;
 }
 
 interface Outcome {
@@ -143,7 +344,9 @@ function AssistantMessage(props: { message: Rec; outcomes: Map<string, Outcome>;
 			nodes.push(
 				<details key={index} className="thinking">
 					<summary>Thinking</summary>
-					<p>{str(block.thinking)}</p>
+					<div className="thinking-body">
+						<Prose text={str(block.thinking)} />
+					</div>
 				</details>,
 			);
 		} else if (block.type === "toolCall") {
